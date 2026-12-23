@@ -25,15 +25,15 @@ The expression is compiled once by both, and every evaluation is given new value
 
 | Evaluate, compiled once | evalexpr, `HashMapContext` | evalexpr, context by hand | quickexpr | Faster |
 |---|---|---|---|---|
-| `age >= 18` | 150 ns | 101 ns | 41 ns | 2.5x |
-| `plan == "pro"` | 162 ns | 100 ns | 40 ns | 2.5x |
-| `price * qty` | 208 ns | 109 ns | 42 ns | 2.6x |
-| `round(price * 1.1 * 100) / 100` | 326 ns | 275 ns | 68 ns | 4.0x |
-| `role == "admin" \|\| role == "editor" && owner` | 363 ns | 240 ns | 71 ns | 3.4x |
-| `contains(("free", "pro", "team"), plan)` | 1,116 ns | 1,062 ns | 46 ns | 23.1x |
-| `str::to_lowercase(email) == "ada@example.com"` | 271 ns | 216 ns | 82 ns | 2.7x |
-| `total = price * qty; total > 100 && total < 500` | 617 ns | 467 ns | 118 ns | 3.9x |
-| 150 operands, 4 variables, `+ - * /` | 14,384 ns | 11,733 ns | 1,502 ns | 7.8x |
+| `age >= 18` | 154 ns | 101 ns | 42 ns | 2.4x |
+| `plan == "pro"` | 160 ns | 101 ns | 41 ns | 2.5x |
+| `price * qty` | 209 ns | 106 ns | 42 ns | 2.5x |
+| `round(price * 1.1 * 100) / 100` | 327 ns | 282 ns | 68 ns | 4.1x |
+| `role == "admin" \|\| role == "editor" && owner` | 366 ns | 241 ns | 72 ns | 3.4x |
+| `contains(("free", "pro", "team"), plan)` | 1,188 ns | 1,153 ns | 46 ns | 25.2x |
+| `str::to_lowercase(email) == "ada@example.com"` | 280 ns | 226 ns | 83 ns | 2.7x |
+| `total = price * qty; total > 100 && total < 500` | 640 ns | 461 ns | 120 ns | 3.9x |
+| 150 operands, 4 variables, `+ - * /` | 14,356 ns | 11,670 ns | 1,499 ns | 7.8x |
 
 ### Compile
 
@@ -41,18 +41,18 @@ From the text to what is kept and evaluated.
 
 | Compile | evalexpr | quickexpr | Faster |
 |---|---|---|---|
-| `age >= 18` | 521 ns | 508 ns | 1.0x |
-| `plan == "pro"` | 545 ns | 542 ns | 1.0x |
-| `price * qty` | 675 ns | 472 ns | 1.4x |
-| `round(price * 1.1 * 100) / 100` | 1,696 ns | 1,100 ns | 1.5x |
-| `role == "admin" \|\| role == "editor" && owner` | 1,781 ns | 1,183 ns | 1.5x |
-| `contains(("free", "pro", "team"), plan)` | 1,906 ns | 1,603 ns | 1.2x |
-| `str::to_lowercase(email) == "ada@example.com"` | 1,350 ns | 907 ns | 1.5x |
-| `total = price * qty; total > 100 && total < 500` | 2,896 ns | 1,762 ns | 1.6x |
-| 150 operands, 4 variables, `+ - * /` | 59,618 ns | 28,057 ns | 2.1x |
-| evalexpr's benchmark: 300 small expressions | 254,549 ns | 214,561 ns | 1.2x |
-| evalexpr's benchmark: a chain of them, 3,900 characters | 279,587 ns | 150,228 ns | 1.9x |
-| evalexpr's benchmark: one deep expression, 3,900 characters | 277,774 ns | 157,321 ns | 1.8x |
+| `age >= 18` | 519 ns | 520 ns | 1.0x |
+| `plan == "pro"` | 558 ns | 549 ns | 1.0x |
+| `price * qty` | 673 ns | 488 ns | 1.4x |
+| `round(price * 1.1 * 100) / 100` | 1,749 ns | 1,130 ns | 1.5x |
+| `role == "admin" \|\| role == "editor" && owner` | 1,852 ns | 1,253 ns | 1.5x |
+| `contains(("free", "pro", "team"), plan)` | 1,938 ns | 1,628 ns | 1.2x |
+| `str::to_lowercase(email) == "ada@example.com"` | 1,398 ns | 945 ns | 1.5x |
+| `total = price * qty; total > 100 && total < 500` | 2,985 ns | 1,819 ns | 1.6x |
+| 150 operands, 4 variables, `+ - * /` | 63,224 ns | 28,827 ns | 2.2x |
+| evalexpr's benchmark: 300 small expressions | 273,916 ns | 215,706 ns | 1.3x |
+| evalexpr's benchmark: a chain of them, 3,900 characters | 292,201 ns | 239,579 ns | 1.2x |
+| evalexpr's benchmark: one deep expression, 3,900 characters | 280,516 ns | 156,863 ns | 1.8x |
 
 ### Regular expressions
 
@@ -62,42 +62,42 @@ that comes from a value is compiled at every evaluation by both.
 
 | Regular expressions | evalexpr, `HashMapContext` | evalexpr, context by hand | quickexpr | Faster |
 |---|---|---|---|---|
-| `str::regex_matches(email, "^[a-z0-9._-]+@[a-z0-9-]+[.][a-z.]+$")` | 14,915 ns | 14,779 ns | 79 ns | 187x |
-| `str::regex_replace(text, "[0-9]{4,}", "****")` | 59,216 ns | 58,762 ns | 195 ns | 300x |
+| `str::regex_matches(email, "^[a-z0-9._-]+@[a-z0-9-]+[.][a-z.]+$")` | 14,584 ns | 14,641 ns | 79 ns | 184x |
+| `str::regex_replace(text, "[0-9]{4,}", "****")` | 60,671 ns | 60,084 ns | 197 ns | 305x |
 
 ## Against evalexpr 11.3.1
 
 | Evaluate, compiled once | evalexpr, `HashMapContext` | evalexpr, context by hand | quickexpr | Faster |
 |---|---|---|---|---|
-| `age >= 18` | 154 ns | 106 ns | 40 ns | 2.7x |
-| `plan == "pro"` | 156 ns | 103 ns | 40 ns | 2.6x |
-| `price * qty` | 209 ns | 107 ns | 43 ns | 2.5x |
-| `round(price * 1.1 * 100) / 100` | 328 ns | 279 ns | 68 ns | 4.1x |
-| `role == "admin" \|\| role == "editor" && owner` | 362 ns | 244 ns | 72 ns | 3.4x |
-| `contains(("free", "pro", "team"), plan)` | 1,122 ns | 1,065 ns | 45 ns | 23.7x |
-| `str::to_lowercase(email) == "ada@example.com"` | 272 ns | 223 ns | 81 ns | 2.7x |
-| `total = price * qty; total > 100 && total < 500` | 622 ns | 466 ns | 119 ns | 3.9x |
-| 150 operands, 4 variables, `+ - * /` | 14,438 ns | 11,925 ns | 1,510 ns | 7.9x |
+| `age >= 18` | 155 ns | 104 ns | 39 ns | 2.6x |
+| `plan == "pro"` | 157 ns | 101 ns | 40 ns | 2.5x |
+| `price * qty` | 209 ns | 106 ns | 43 ns | 2.5x |
+| `round(price * 1.1 * 100) / 100` | 329 ns | 283 ns | 69 ns | 4.1x |
+| `role == "admin" \|\| role == "editor" && owner` | 360 ns | 244 ns | 72 ns | 3.4x |
+| `contains(("free", "pro", "team"), plan)` | 1,125 ns | 1,068 ns | 45 ns | 23.6x |
+| `str::to_lowercase(email) == "ada@example.com"` | 279 ns | 222 ns | 81 ns | 2.7x |
+| `total = price * qty; total > 100 && total < 500` | 619 ns | 477 ns | 120 ns | 4.0x |
+| 150 operands, 4 variables, `+ - * /` | 14,457 ns | 11,939 ns | 1,503 ns | 7.9x |
 
 | Compile | evalexpr | quickexpr | Faster |
 |---|---|---|---|
-| `age >= 18` | 534 ns | 521 ns | 1.0x |
-| `plan == "pro"` | 583 ns | 561 ns | 1.0x |
-| `price * qty` | 707 ns | 488 ns | 1.4x |
-| `round(price * 1.1 * 100) / 100` | 1,737 ns | 1,147 ns | 1.5x |
-| `role == "admin" \|\| role == "editor" && owner` | 1,794 ns | 1,202 ns | 1.5x |
-| `contains(("free", "pro", "team"), plan)` | 1,956 ns | 1,627 ns | 1.2x |
-| `str::to_lowercase(email) == "ada@example.com"` | 1,374 ns | 931 ns | 1.5x |
-| `total = price * qty; total > 100 && total < 500` | 2,920 ns | 1,805 ns | 1.6x |
-| 150 operands, 4 variables, `+ - * /` | 61,246 ns | 28,268 ns | 2.2x |
-| evalexpr's benchmark: 300 small expressions | 254,522 ns | 225,632 ns | 1.1x |
-| evalexpr's benchmark: a chain of them, 3,900 characters | 301,686 ns | 156,956 ns | 1.9x |
-| evalexpr's benchmark: one deep expression, 3,900 characters | 278,681 ns | 158,509 ns | 1.8x |
+| `age >= 18` | 533 ns | 525 ns | 1.0x |
+| `plan == "pro"` | 570 ns | 570 ns | 1.0x |
+| `price * qty` | 699 ns | 486 ns | 1.4x |
+| `round(price * 1.1 * 100) / 100` | 1,707 ns | 1,126 ns | 1.5x |
+| `role == "admin" \|\| role == "editor" && owner` | 1,802 ns | 1,220 ns | 1.5x |
+| `contains(("free", "pro", "team"), plan)` | 1,934 ns | 1,650 ns | 1.2x |
+| `str::to_lowercase(email) == "ada@example.com"` | 1,377 ns | 931 ns | 1.5x |
+| `total = price * qty; total > 100 && total < 500` | 2,877 ns | 1,854 ns | 1.6x |
+| 150 operands, 4 variables, `+ - * /` | 61,042 ns | 28,490 ns | 2.1x |
+| evalexpr's benchmark: 300 small expressions | 262,699 ns | 220,389 ns | 1.2x |
+| evalexpr's benchmark: a chain of them, 3,900 characters | 275,008 ns | 151,471 ns | 1.8x |
+| evalexpr's benchmark: one deep expression, 3,900 characters | 274,299 ns | 156,848 ns | 1.7x |
 
 | Regular expressions | evalexpr, `HashMapContext` | evalexpr, context by hand | quickexpr | Faster |
 |---|---|---|---|---|
-| `str::regex_matches(email, "^[a-z0-9._-]+@[a-z0-9-]+[.][a-z.]+$")` | 14,894 ns | 14,746 ns | 78 ns | 188x |
-| `str::regex_replace(text, "[0-9]{4,}", "****")` | 59,585 ns | 59,042 ns | 205 ns | 288x |
+| `str::regex_matches(email, "^[a-z0-9._-]+@[a-z0-9-]+[.][a-z.]+$")` | 14,815 ns | 14,718 ns | 79 ns | 186x |
+| `str::regex_replace(text, "[0-9]{4,}", "****")` | 60,811 ns | 60,411 ns | 207 ns | 292x |
 
 ## What drives the numbers
 
@@ -115,6 +115,10 @@ Some expressions gain more than others:
   own evaluation benchmarks are all of that kind, so they are left out: evaluating them in quickexpr
   would only return the kept answer.
 - Very short expressions take both about the same time to compile.
+- Compiling 3,900 characters takes quickexpr 350 KB of memory for a moment. In some runs the C library
+  gives that back to the system after each compile and fetches it again, and then the chain takes about
+  240,000 ns and is 1.2x faster. Otherwise it takes about 155,000 ns and is 1.8x faster. It was 240,000 ns
+  in three of the ten runs.
 
 The last three rows of the compile tables follow the shapes of evalexpr 11.3.1's own parsing
 benchmarks, with our generator. The originals are 100,000 characters long. These stop at 3,900,
@@ -127,7 +131,7 @@ Rust 1.100.1 in release mode. A time is the median of 150 samples of at least a 
 from each crate in turn. Both must give the same answers before anything is timed.
 
 Each version was run five times, in turn, and the tables are the middle run. The mean for evaluating
-was between 4.2x and 4.3x in the five runs with 14.0.0, and between 4.2x and 4.3x in the five with 11.3.1.
+was 4.2x in all five runs with 14.0.0, and between 4.2x and 4.4x in the five with 11.3.1.
 
 ## The licence of evalexpr 12 and later
 

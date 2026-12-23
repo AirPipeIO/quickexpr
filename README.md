@@ -32,7 +32,7 @@ It is for expressions that arrive while a program runs: rules in a settings file
 pricing formula, a filter in a request. It is made by [Air Pipe](https://airpipe.io), the unified backend
 for APIs, workflow automation and AI agents.
 
-- **Compiled once.** Evaluating `age >= 18` takes 41 ns, and strings are borrowed, not copied. See
+- **Compiled once.** Evaluating `age >= 18` takes 42 ns, and strings are borrowed, not copied. See
   [Speed](#speed).
 - **Values stay values.** A slot holds one operand of one type, whatever text is in it.
 - **Safe with expressions from strangers.** Size, stack and memory are bounded, and nothing in the
@@ -238,13 +238,13 @@ On one core of an AMD EPYC 9J14:
 
 | | evalexpr 14.0.0 | quickexpr | Faster |
 |---|---|---|---|
-| Evaluate `age >= 18` | 101 ns | 41 ns | 2.5x |
-| Evaluate `round(price * 1.1 * 100) / 100` | 275 ns | 68 ns | 4.0x |
-| Evaluate `role == "admin" \|\| role == "editor" && owner` | 240 ns | 71 ns | 3.4x |
-| Evaluate 150 operands with 4 variables | 11,733 ns | 1,502 ns | 7.8x |
-| Match an email address with a regular expression | 14,779 ns | 79 ns | 187x |
-| Compile `age >= 18` | 521 ns | 508 ns | 1.0x |
-| Compile `round(price * 1.1 * 100) / 100` | 1,696 ns | 1,100 ns | 1.5x |
+| Evaluate `age >= 18` | 101 ns | 42 ns | 2.4x |
+| Evaluate `round(price * 1.1 * 100) / 100` | 282 ns | 68 ns | 4.1x |
+| Evaluate `role == "admin" \|\| role == "editor" && owner` | 241 ns | 72 ns | 3.4x |
+| Evaluate 150 operands with 4 variables | 11,670 ns | 1,499 ns | 7.8x |
+| Match an email address with a regular expression | 14,641 ns | 79 ns | 184x |
+| Compile `age >= 18` | 519 ns | 520 ns | 1.0x |
+| Compile `round(price * 1.1 * 100) / 100` | 1,749 ns | 1,130 ns | 1.5x |
 
 Over all the expressions measured, evaluating is 4.2 times as fast and compiling 1.4 times (geometric
 means, without the regular expression). evalexpr also compiles once here, and is given its values in
