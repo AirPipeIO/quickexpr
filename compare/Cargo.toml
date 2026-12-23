@@ -1,0 +1,30 @@
+# The same expressions put to quickexpr and to evalexpr 11.3.1, the last release under the MIT
+# licence. Never move this to 12 or later, which is AGPL-3.0: latest/ is for that. Its own workspace,
+# so evalexpr is never a dependency of quickexpr, not even for its tests. Run from this directory:
+#   cargo test --release --features regex
+#   cargo bench
+#   cargo bench --features regex      the regular expressions only
+[package]
+name = "quickexpr-compare"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[features]
+regex = ["quickexpr/regex", "evalexpr/regex_support"]
+
+[dev-dependencies]
+quickexpr = { path = ".." }
+evalexpr = "=11.3.1"
+
+[[bench]]
+name = "speed"
+harness = false
+
+[profile.release]
+debug = 1
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("latest", "rand"))'] }

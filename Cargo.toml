@@ -1,0 +1,31 @@
+[package]
+name = "quickexpr"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "Fast, safe expression evaluator for Rust: compile once, evaluate many times."
+readme = "README.md"
+repository = "https://github.com/AirPipeIO/quickexpr"
+homepage = "https://airpipe.io"
+keywords = ["expression", "evaluator", "evaluate", "rules", "formula"]
+categories = ["parser-implementations", "mathematics", "template-engine"]
+license = "Apache-2.0"
+# The harness against evalexpr is its own workspace, so its dependencies never reach this crate.
+exclude = ["compare", ".github", ".gitattributes", ".gitignore", "rustfmt.toml"]
+
+[features]
+# `str::regex_matches` and `str::regex_replace`.
+regex = ["dep:regex"]
+# `random`.
+rand = ["dep:rand"]
+
+[dependencies]
+regex = { version = "1.10", optional = true }
+rand = { version = "0.9", optional = true, default-features = false, features = ["thread_rng"] }
+
+[package.metadata.docs.rs]
+all-features = true
+
+# Regular expressions are too slow for the tests without it.
+[profile.dev.package."*"]
+opt-level = 3

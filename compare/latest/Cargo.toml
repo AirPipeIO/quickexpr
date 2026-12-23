@@ -1,0 +1,29 @@
+# The speed of quickexpr and of evalexpr's latest version, which is AGPL-3.0. Its own workspace, and
+# only this benchmark links that version: quickexpr and compare/ never depend on it. Run it, and never
+# distribute what it builds. No code, test or expression here may come from evalexpr 12 or later.
+#   cargo bench
+[package]
+name = "quickexpr-compare-latest"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[features]
+default = ["latest"]
+latest = []
+regex = ["quickexpr/regex", "evalexpr/regex"]
+
+[dev-dependencies]
+quickexpr = { path = "../.." }
+quickexpr-compare = { path = ".." }
+evalexpr = "=14.0.0"
+
+[[bench]]
+name = "speed"
+path = "../benches/speed.rs"
+harness = false
+
+[profile.release]
+debug = 1

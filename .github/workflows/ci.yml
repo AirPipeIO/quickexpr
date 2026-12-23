@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup update stable --no-self-update && rustup default stable
+      # Both builds: arithmetic that would only wrap in one of them is a bug.
+      - run: cargo test --no-fail-fast
+      - run: cargo test --release --no-fail-fast
+      - run: cargo test --release --all-features --no-fail-fast
+      - run: cargo run --release --example rules
+      - run: cargo run --release --example pricing
+      - run: cargo run --release --example editor
+      - run: cargo run --release --example template
+      - run: cargo run --release --example limits
+
+  oldest-rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The rust-version in Cargo.toml.
+      - run: rustup toolchain install 1.80.0 --profile minimal --no-self-update
+      - run: cargo +1.80.0 test --no-fail-fast
+      - run: cargo +1.80.0 test --all-features --no-fail-fast
+
+  lint:
+    runs-on: ubuntu-latest
+    env:
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup update stable --no-self-update && rustup default stable && rustup component add clippy rustfmt
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --all-targets --features regex -- -D warnings
+      - run: cargo clippy --all-targets --features rand -- -D warnings
+      - run: cargo clippy --all-targets --all-features -- -D warnings
+      - run: cargo doc --no-deps --all-features
+      - run: cargo package
+      - name: It builds for WebAssembly
+        run: rustup target add wasm32-unknown-unknown && cargo build --target wasm32-unknown-unknown --features regex
+      - name: The crate has no dependencies by default
+        run: test "$(cargo tree --edges all --prefix none | wc -l)" -eq 1
+
+  compare:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: compare
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup update stable --no-self-update && rustup default stable && rustup component add clippy rustfmt
+      - run: cargo fmt --check
+      - run: cargo clippy --release --all-targets --features regex --locked -- -D warnings
+      - name: The same answers as evalexpr 11.3.1
+        run: cargo test --release --features regex --locked
+      # Shared machines are too noisy to time anything, so the benchmarks are only built.
+      - run: cargo bench --no-run --locked
+      - run: cargo bench --no-run --locked
+        working-directory: compare/latest

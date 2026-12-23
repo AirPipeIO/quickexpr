@@ -1,0 +1,303 @@
+use crate::error::{Error, Span};
+use crate::function::Function;
+use crate::{compile, Expr, MAX_BUILT_BYTES, MAX_CODE_LEN, MAX_OPERATORS};
+
+/// A piece of an expression, for a caller that already knows where its values go.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Part<'p> {
+    /// The expression's own text.
+    Text(&'p str),
+    /// The value of this slot: an operand of its own, or, inside a string literal, text that is
+    /// part of that string.
+    Slot(usize),
+}
+
+/// How to compile an expression.
+///
+/// It only borrows its settings, so making one costs nothing. Compiling is the expensive part, and is
+/// meant to happen once: keep the [`Expr`].
+///
+/// Without settings the language is that of evalexpr 11.3.1. Each setting changes one thing:
+///
+/// | Setting | |
+/// |---|---|
+/// | [`names`](Self::names) | names the expression may read |
+/// | [`functions`](Self::functions) | functions written in Rust |
+/// | [`read_only`](Self::read_only) | no assignments |
+/// | [`float_division`](Self::float_division) | `1 / 4` is `0.25` |
+/// | [`short_circuit`](Self::short_circuit) | `&&`, `\|\|` and `if` evaluate only what they need |
+/// | [`square_brackets`](Self::square_brackets) | `list[0]`, and lists written `[1, 2]` |
+/// | [`untyped_variables`](Self::untyped_variables) | a variable can change its type |
+/// | [`strict`](Self::strict) | an expression that cannot work is an error when it is compiled |
+/// | [`locate_errors`](Self::locate_errors) | errors say where in the text they are |
+/// | [`max_operators`](Self::max_operators), [`max_code_len`](Self::max_code_len), [`max_built_bytes`](Self::max_built_bytes) | the limits |
+#[derive(Clone, Copy, Debug)]
+pub struct Compiler<'n> {
+    pub(crate) names: &'n [&'n str],
+    pub(crate) functions: &'n [Function],
+    pub(crate) read_only: bool,
+    pub(crate) float_division: bool,
+    pub(crate) short_circuit: bool,
+    pub(crate) square_brackets: bool,
+    pub(crate) untyped_variables: bool,
+    pub(crate) strict: bool,
+    pub(crate) locate_errors: bool,
+    pub(crate) max_operators: usize,
+    pub(crate) max_code_len: usize,
+    pub(crate) max_built_bytes: usize,
+}
+
+impl Default for Compiler<'_> {
+    fn default() -> Self {
+        Self {
+            names: &[],
+            functions: &[],
+            read_only: false,
+            float_division: false,
+            short_circuit: false,
+            square_brackets: false,
+            untyped_variables: false,
+            strict: false,
+            locate_errors: false,
+            max_operators: MAX_OPERATORS,
+            max_code_len: MAX_CODE_LEN,
+            max_built_bytes: MAX_BUILT_BYTES,
+        }
+    }
+}
+
+impl<'n> Compiler<'n> {
+    /// No names, and assignments allowed.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Names the expression may read: the first is slot 0, and so on. A name can have dots in it.
+    ///
+    /// A name in the expression that is neither here nor assigned before it is read is an
+    /// [`Error::UnknownVariable`] when the evaluation reaches it, not when it is compiled, unless the
+    /// compiler is [`strict`](Self::strict).
+    ///
+    /// ```
+    /// use quickexpr::{Compiler, Value};
+    ///
+    /// let names = ["order.price", "order.qty"];
+    /// let total = Compiler::new().names(&names).compile("order.price * order.qty")?;
+    /// assert_eq!(total.eval(&[Value::Float(12.5), Value::Int(3)])?, Value::Float(37.5));
+    /// # Ok::<(), quickexpr::Error>(())
+    /// ```
+    pub fn names(self, names: &'n [&'n str]) -> Self {
+        Self { names, ..self }
+    }
+
+    /// Functions the expression may call, beside those of the language. One with the name of a function
+    /// of the language takes its place. See [`Function`].
+    ///
+    /// ```
+    /// use quickexpr::{Compiler, Function, Value};
+    ///
+    /// let functions = [Function::new("stock", |product| match product.as_str()? {
+    ///     "lamp" => Ok(Value::Int(3)),
+    ///     _ => Err("no such product".into()),
+    /// })];
+    /// let compiler = Compiler::new().functions(&functions);
+    /// assert!(compiler.compile("stock(\"lamp\") > 0")?.eval_bool(&[])?);
+    ///
+    /// let error = compiler.compile("stock(\"sofa\") > 0")?.eval(&[]).unwrap_err();
+    /// assert_eq!(error.to_string(), "Error: no such product");
+    /// # Ok::<(), quickexpr::Error>(())
+    /// ```
+    pub fn functions(self, functions: &'n [Function]) -> Self {
+        Self { functions, ..self }
+    }
+
+    /// Refuse assignments (`a = 1`) when they are evaluated.
+    ///
+    /// Assignments never reach the caller's values, with this or without it: they are gone when the
+    /// evaluation ends. This is for a condition where `plan = "pro"` is a mistake for `==`.
+    ///
+    /// ```
+    /// use quickexpr::{Compiler, Error};
+    ///
+    /// let rule = Compiler::new().names(&["plan"]).read_only().compile("plan = \"pro\"")?;
+    /// assert_eq!(rule.eval(&["free".into()]), Err(Error::ReadOnly));
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn read_only(self) -> Self {
+        Self { read_only: true, ..self }
+    }
+
+    /// Dividing always gives a float, also for two integers. Dividing by zero then gives `inf` or `nan`,
+    /// as it does for floats. `%` stays as it is.
+    ///
+    /// ```
+    /// use quickexpr::{Compiler, Expr, Value};
+    ///
+    /// assert_eq!(Expr::new("1 / 16")?.eval(&[])?, Value::Int(0));
+    /// assert_eq!(Compiler::new().float_division().compile("1 / 16")?.eval(&[])?, Value::Float(0.0625));
+    /// # Ok::<(), quickexpr::Error>(())
+    /// ```
+    pub fn float_division(self) -> Self {
+        Self { float_division: true, ..self }
+    }
+
+    /// Evaluate only what decides the result: the right of `&&` only after a true left, the right of `||`
+    /// only after a false one, and only the chosen value of `if`. What is not evaluated cannot fail and
+    /// assigns nothing.
+    ///
+    /// ```
+    /// use quickexpr::{Compiler, Error, Expr, Value};
+    ///
+    /// let text = "count != 0 && total / count > 10";
+    /// let compiler = Compiler::new().names(&["total", "count"]);
+    /// let values = [Value::Int(100), Value::Int(0)];
+    /// assert!(matches!(compiler.compile(text)?.eval_bool(&values), Err(Error::Arithmetic { .. })));
+    /// assert_eq!(compiler.short_circuit().compile(text)?.eval_bool(&values), Ok(false));
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn short_circuit(self) -> Self {
+        Self { short_circuit: true, ..self }
+    }
+
+    /// Give square brackets a meaning. After a value they read one member of a list, counted from 0:
+    /// `list[0]`. Anywhere else they are a list, of any length: `[1, 2]`, `[1]`, `[]`.
+    ///
+    /// Without this they are part of names, as in evalexpr: `a[0]` is one name.
+    ///
+    /// ```
+    /// use quickexpr::{Compiler, Value};
+    ///
+    /// let compiler = Compiler::new().square_brackets().names(&["rows", "n"]);
+    /// let cell = compiler.compile("rows[n + 1][0]")?;
+    /// let rows = Value::Tuple(vec![Value::Empty, Value::Tuple(vec!["Ada".into(), 36.into()])]);
+    /// assert_eq!(cell.eval(&[rows, Value::Int(0)])?, "Ada".into());
+    /// # Ok::<(), quickexpr::Error>(())
+    /// ```
+    pub fn square_brackets(self) -> Self {
+        Self { square_brackets: true, ..self }
+    }
+
+    /// Let an assignment give a variable a value of another type than it has.
+    ///
+    /// The values of the slots can be of another type at each evaluation with this or without it.
+    ///
+    /// ```
+    /// use quickexpr::{Compiler, Expr, Value};
+    ///
+    /// let text = "id = 42; id = \"n-\" + str::from(id); id";
+    /// assert!(Expr::new(text)?.eval(&[]).is_err());
+    /// assert_eq!(Compiler::new().untyped_variables().compile(text)?.eval(&[])?, "n-42".into());
+    /// # Ok::<(), quickexpr::Error>(())
+    /// ```
+    pub fn untyped_variables(self) -> Self {
+        Self { untyped_variables: true, ..self }
+    }
+
+    /// Refuse to compile an expression that no values can make work: one with an unknown name or function,
+    /// a number that is not one, an operator without its operands, or a part that fails at every
+    /// evaluation, such as `"a" * 2`. Without this, those are errors of the evaluation that reaches them.
+    ///
+    /// ```
+    /// use quickexpr::{Compiler, Error};
+    ///
+    /// let compiler = Compiler::new().names(&["price"]).strict();
+    /// assert_eq!(compiler.compile("pirce * 2").unwrap_err(), Error::UnknownVariable("pirce".into()));
+    /// assert_eq!(compiler.compile("price * 1_000").unwrap_err(), Error::InvalidNumber("1_000".into()));
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn strict(self) -> Self {
+        Self { strict: true, ..self }
+    }
+
+    /// Make errors say where in the text they are, as an [`Error::At`]. It costs an evaluation that
+    /// succeeds nothing.
+    ///
+    /// ```
+    /// use quickexpr::Compiler;
+    ///
+    /// let text = "price * (100 - discount) / 100";
+    /// let price = Compiler::new().names(&["price", "discount"]).locate_errors().compile(text)?;
+    /// let error = price.eval(&[20.into(), "10%".into()]).unwrap_err();
+    /// assert_eq!(&text[error.position().unwrap()], "100 - discount");
+    /// # Ok::<(), quickexpr::Error>(())
+    /// ```
+    pub fn locate_errors(self) -> Self {
+        Self { locate_errors: true, ..self }
+    }
+
+    /// The most brackets and operator characters an expression may hold, in place of [`MAX_OPERATORS`].
+    ///
+    /// The stack stays bounded whatever this is. Compiling can take time in proportion to its square, so
+    /// raise it for expressions that you or your program write.
+    ///
+    /// ```
+    /// use quickexpr::{Compiler, Error, Expr, Value};
+    ///
+    /// let sum = "1 + ".repeat(5_000) + "1";
+    /// assert_eq!(Expr::new(&sum).unwrap_err(), Error::TooManyOperators(1000));
+    /// let compiler = Compiler::new().max_operators(5_000).max_code_len(20_001);
+    /// assert_eq!(compiler.compile(&sum)?.eval(&[])?, Value::Int(5_001));
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn max_operators(self, max_operators: usize) -> Self {
+        Self { max_operators, ..self }
+    }
+
+    /// The most characters an expression may hold outside its strings and comments, in place of
+    /// [`MAX_CODE_LEN`]. More than 2^30 is 2^30.
+    pub fn max_code_len(self, max_code_len: usize) -> Self {
+        // Steps and values are counted in 32 bits.
+        Self { max_code_len: max_code_len.min(1 << 30), ..self }
+    }
+
+    /// The most memory that the strings and lists one evaluation builds may take, in place of
+    /// [`MAX_BUILT_BYTES`]. With `usize::MAX` there is no limit.
+    ///
+    /// ```
+    /// use quickexpr::{Compiler, Error};
+    ///
+    /// let twice = Compiler::new().names(&["a"]).max_built_bytes(1000).compile("a + a")?;
+    /// assert_eq!(twice.eval(&["x".repeat(500).into()])?, "x".repeat(1000).into());
+    /// assert_eq!(twice.eval(&["x".repeat(501).into()]), Err(Error::TooLarge(1000)));
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn max_built_bytes(self, max_built_bytes: usize) -> Self {
+        Self { max_built_bytes, ..self }
+    }
+
+    /// Compile an expression.
+    ///
+    /// Malformed text is an error here. What depends on the values, or on being reached, is an error
+    /// of the evaluation: a wrong type, an unknown name, an operator without its operands. See
+    /// [`strict`](Self::strict) to have more of them here.
+    pub fn compile(&self, text: &str) -> Result<Expr, Error> {
+        self.compile_parts(&[Part::Text(text)])
+    }
+
+    /// Compile an expression whose slots are already marked. Slots and names share one list: with
+    /// two names, the first slot after them is 2.
+    ///
+    /// A slot outside a string is an operand of its own. A slot inside a string is part of the
+    /// string:
+    ///
+    /// ```
+    /// use quickexpr::{Compiler, Part::{Slot, Text}, Value};
+    ///
+    /// let greeting = Compiler::new().compile_parts(&[Text("\"Hello, "), Slot(0), Text("!\"")])?;
+    /// assert_eq!(greeting.eval(&["Ada".into()])?, Value::from("Hello, Ada!"));
+    /// # Ok::<(), quickexpr::Error>(())
+    /// ```
+    pub fn compile_parts(&self, parts: &[Part<'_>]) -> Result<Expr, Error> {
+        compile::compile(self, parts).map(Expr)
+    }
+
+    /// The error, with its place if errors are to have one.
+    #[cold]
+    pub(crate) fn at(&self, span: Span, error: Error) -> Error {
+        if self.locate_errors {
+            span.locate(error)
+        } else {
+            error
+        }
+    }
+}

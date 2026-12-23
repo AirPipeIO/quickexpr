@@ -1,0 +1,6 @@
+/target
+/compare/target
+/compare/latest/target
+Cargo.lock
+!/compare/Cargo.lock
+!/compare/latest/Cargo.lock
