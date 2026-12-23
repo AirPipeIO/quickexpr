@@ -41,14 +41,15 @@ jobs:
           test "$GITHUB_REF_NAME" = "v$version"
           grep -qE "^## ${version//./\\.} \([0-9]{4}-[0-9]{2}-[0-9]{2}\)$" CHANGELOG.md
           echo "version=$version" >> "$GITHUB_OUTPUT"
+      # Files go outside the checkout: cargo does not publish from one with changes.
       - name: Whether crates.io has it already
         id: crates-io
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          status=$(curl -sS --retry 3 -o index -w '%{http_code}' https://index.crates.io/qu/ic/quickexpr)
+          status=$(curl -sS --retry 3 -o "$RUNNER_TEMP/index" -w '%{http_code}' https://index.crates.io/qu/ic/quickexpr)
           test "$status" = 200
-          jq -s --arg version "$VERSION" '"published=\(any(.vers == $version))"' -r index >> "$GITHUB_OUTPUT"
+          jq -s --arg version "$VERSION" '"published=\(any(.vers == $version))"' -r "$RUNNER_TEMP/index" >> "$GITHUB_OUTPUT"
       # Everything is built and checked before there is a token.
       - run: cargo publish --dry-run
       - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
@@ -72,6 +73,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          awk -v heading="## ${GITHUB_REF_NAME#v} " 'index($0, "## ") == 1 { on = index($0, heading) == 1; next } on' CHANGELOG.md > notes.md
-          grep -q . notes.md
-          gh release view "$GITHUB_REF_NAME" || gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes-file notes.md
+          awk -v heading="## ${GITHUB_REF_NAME#v} " 'index($0, "## ") == 1 { on = index($0, heading) == 1; next } on' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          grep -q . "$RUNNER_TEMP/notes.md"
+          gh release view "$GITHUB_REF_NAME" || gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md"
