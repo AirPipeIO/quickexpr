@@ -11,7 +11,7 @@ keywords = ["expression", "evaluator", "evaluate", "rules", "formula"]
 categories = ["parser-implementations", "mathematics", "template-engine"]
 license = "Apache-2.0"
 # The harness against evalexpr is its own workspace, so its dependencies never reach this crate.
-exclude = ["compare", ".github", ".gitattributes", ".gitignore", "rustfmt.toml"]
+exclude = ["compare", ".github", ".gitattributes", ".gitignore", "deny.toml", "rustfmt.toml"]
 
 [features]
 # `str::regex_matches` and `str::regex_replace`.

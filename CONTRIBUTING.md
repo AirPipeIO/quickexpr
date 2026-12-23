@@ -22,4 +22,14 @@ cd compare && cargo test --release --features regex
 - **An example in LANGUAGE.md is a test.** `tests/docs.rs` evaluates each one, and fails when a function
   is missing from the page.
 
+## Releasing
+
+1. Set the version in `Cargo.toml`, and give it a heading with the date in `CHANGELOG.md`. A change that
+   breaks programs using the crate takes the next `0.x`, anything else the next `0.x.y`. CI checks that.
+2. Merge it, and push a tag for it: `git tag v0.1.1 && git push origin v0.1.1`.
+
+The Release workflow runs every test again, publishes to crates.io and makes the GitHub release.
+
+## Licence
+
 Contributions are under the same licence as the crate, Apache-2.0.
