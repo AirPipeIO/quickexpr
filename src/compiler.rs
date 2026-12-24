@@ -402,7 +402,7 @@ impl<'n> Compiler<'n> {
 
     /// Let the largest and the smallest integer take part in `min` and `max`, as evalexpr does: it starts from
     /// them and looks for a larger or smaller value. So `max` of nothing but floats below the smallest integer
-    /// gives that integer, and `max(())` does too.
+    /// gives that integer, and `max` of an empty list does too.
     ///
     /// ```
     /// use quickexpr::{Compiler, Expr, Value};
@@ -493,10 +493,10 @@ impl<'n> Compiler<'n> {
     }
 
     /// The most lists that an evaluation may put inside each other, in place of
-    /// [`MAX_NESTING`](crate::MAX_NESTING).
+    /// [`MAX_NESTING`](crate::MAX_NESTING). More than `u32::MAX` is that.
     ///
-    /// An evaluation takes no stack for them, but Rust does when it drops such a [`Value`](crate::Value): about
-    /// 50 bytes for each list inside another in a release build, and 200 in a debug build.
+    /// An evaluation takes no stack for them, but Rust does when it drops such a [`Value`](crate::Value): 50
+    /// to 70 bytes for each list inside another in a release build, and 200 in a debug build.
     pub const fn max_nesting(self, max_nesting: usize) -> Self {
         Self { max_nesting, ..self }
     }

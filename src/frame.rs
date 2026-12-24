@@ -6,7 +6,7 @@ use crate::error::{Error, Expected};
 use crate::ops::{contains, contains_any, keeps_type, slice, substring, Extreme};
 #[cfg(feature = "regex")]
 use crate::pattern;
-use crate::program::{Code, Named, Program, Setup, Step};
+use crate::program::{AllVariables, Code, Named, Program, Setup, Step, Whose};
 use crate::run::{easy, quick};
 use crate::value::{nests, Type, Value};
 use crate::values::{spare, Kept, Values};
@@ -74,22 +74,26 @@ impl<'a> Host<'a> for Nobody {
 /// Do one step whose operands are all constants, for the compiler: those of `program`, which has nothing
 /// else. They have the registers from number one, and the step writes the first.
 pub(crate) fn fold(step: Step, program: &Program) -> Result<Value<'static>, Error> {
-    let (mut tags, mut bits) = (vec![Tag::Unset; program.registers], vec![0; program.registers]);
+    let (mut tags, mut bits) = (vec![Tag::Unset; program.registers as usize], vec![0; program.registers as usize]);
     let registers = &mut View { tags: &mut tags, bits: &mut bits };
-    program.start_constants(registers);
+    program.start(&[], registers);
     let mut nobody = Nobody;
     let mut frame = Frame::new(program, &[], &mut nobody);
     let cell = frame.step(step, registers)?;
     frame.take(cell).map(Value::into_owned)
 }
 
+/// Names and their values.
+type Others<'a> = Vec<(Box<str>, Value<'a>)>;
+
 /// What an evaluation needs for strings and lists.
 pub(crate) struct Frame<'a, 'h> {
     program: &'a Program,
+    variables: AllVariables<'a>,
     slots: &'a [Value<'a>],
     pub kept: Kept<'a>,
     /// Variables whose names are not in the expression: `("a" + "b") = 1`.
-    others: Vec<(Box<str>, Value<'a>)>,
+    others: Option<Box<Others<'a>>>,
     /// The bytes of strings and lists that were built.
     built: usize,
     /// How many may be before the limits have to be looked at.
@@ -102,10 +106,18 @@ pub(crate) struct Frame<'a, 'h> {
 }
 
 impl<'a, 'h> Frame<'a, 'h> {
+    #[inline(never)]
     pub(crate) fn new(program: &'a Program, slots: &'a [Value<'a>], host: &'h mut dyn Host<'a>) -> Self {
-        let Setup { max_built, max_held, .. } = program.setup;
+        Self::new_here(program, slots, host)
+    }
+
+    /// The same, for where every evaluation comes by.
+    #[inline(always)]
+    pub(crate) fn new_here(program: &'a Program, slots: &'a [Value<'a>], host: &'h mut dyn Host<'a>) -> Self {
+        let Setup { max_built, max_held, .. } = program.setup();
         let kept = Kept::new(host.keeps() == Keeps::AtOnce);
-        Self { program, slots, kept, others: Vec::new(), built: 0, room: max_built.min(max_held), given: 0, stored: 0, host }
+        let variables = program.variables();
+        Self { program, variables, slots, kept, others: None, built: 0, room: max_built.min(max_held), given: 0, stored: 0, host }
     }
 
     fn values(&self) -> Values<'_, 'a> {
@@ -116,20 +128,15 @@ impl<'a, 'h> Frame<'a, 'h> {
     /// and so does what goes wrong here. Gives the first step that is left to do.
     pub(crate) fn ask(&mut self, registers: &mut View<'_>) -> usize {
         let program = self.program;
-        if program.variables.is_empty() || self.host.keeps() == Keeps::NoValues {
+        if self.variables.is_empty() || self.host.keeps() == Keeps::NoValues {
             return 0;
-        }
-        for (at, variable) in program.variables.iter().enumerate() {
-            if variable.slot.is_none() {
-                registers.set(at as u32, Cell::ASK);
-            }
         }
         let mut first = 0;
         for (at, step) in program.steps.iter().enumerate() {
             match step.code {
                 // What the store has after this may be another value.
                 Code::Assign | Code::AssignNamed if self.kept.through => break,
-                Code::Assign if program.setup.untyped => {}
+                Code::Assign if program.setup().untyped => {}
                 Code::Load | Code::Assign => {
                     let Ok(cell) = self.start(step.to, registers) else { continue };
                     registers.set(step.to, cell);
@@ -144,6 +151,18 @@ impl<'a, 'h> Frame<'a, 'h> {
         first
     }
 
+    /// Drop this. Most evaluations have made nothing, and it takes longer to drop that than to see it.
+    #[inline(always)]
+    pub(crate) fn finish(self) {
+        let Self { kept, others, .. } = self;
+        if kept.is_free() {
+            std::mem::forget(kept);
+        }
+        if others.is_none() {
+            std::mem::forget(others);
+        }
+    }
+
     /// Whether the host needs nothing at the end.
     pub(crate) fn is_done(&self) -> bool {
         self.host.keeps() != Keeps::AtEnd
@@ -155,9 +174,9 @@ impl<'a, 'h> Frame<'a, 'h> {
             return;
         }
         let program = self.program;
-        for (at, variable) in program.variables.iter().enumerate() {
+        for (at, variable) in self.variables.iter().enumerate() {
             let cell = registers.get(at as u32);
-            if !variable.assigned || variable.slot.is_some() || !cell.is_set() {
+            if variable.kind != Whose::Assigned || !cell.is_set() {
                 continue;
             }
             let value = match cell.tag {
@@ -168,7 +187,7 @@ impl<'a, 'h> Frame<'a, 'h> {
             };
             self.host.hand_over(Assigned::Variable(at), value);
         }
-        for (name, value) in std::mem::take(&mut self.others) {
+        for (name, value) in self.others.take().into_iter().flat_map(|others| *others) {
             self.host.hand_over(Assigned::Name(name), value);
         }
     }
@@ -197,9 +216,13 @@ impl<'a, 'h> Frame<'a, 'h> {
         }
     }
 
+    fn others(&self) -> &[(Box<str>, Value<'a>)] {
+        self.others.as_deref().map_or(&[], |others| others)
+    }
+
+    #[inline(never)]
     fn name(&self, variable: u32) -> &'a str {
-        let program = self.program;
-        &program.variables[variable as usize].name
+        self.program.name(self.variables.place(variable))
     }
 
     /// Count memory about to be taken for strings and lists.
@@ -215,11 +238,11 @@ impl<'a, 'h> Frame<'a, 'h> {
     /// what is still held is counted.
     #[cold]
     fn make_room(&mut self, bytes: usize) -> Result<(), Error> {
-        let Setup { max_built, max_held, .. } = self.program.setup;
+        let Setup { max_built, max_held, .. } = self.program.setup();
         if self.built > max_built {
             return Err(Error::TooLarge(max_built));
         }
-        let kept = self.kept.iter().chain(self.others.iter().map(|(_, value)| value));
+        let kept = self.kept.iter().chain(self.others.iter().flat_map(|others| others.iter()).map(|(_, value)| value));
         let held = kept.fold(self.stored, |n, value| n.saturating_add(value.clone_size()));
         // An expression that uses each value once for each time it is written holds no more than that.
         let given = self.program.reads().fold(self.given, |n, slot| n.saturating_add(self.slots[slot].size()));
@@ -236,7 +259,7 @@ impl<'a, 'h> Frame<'a, 'h> {
     fn put(&mut self, to: u32, value: Value<'a>) -> Cell {
         let cell = Cell::of(&value, Tag::Kept, to as usize);
         if cell.tag == Tag::Kept {
-            self.kept.put(to, value, self.program.written);
+            self.kept.put(to, value, || self.program.written());
         }
         cell
     }
@@ -263,8 +286,7 @@ impl<'a, 'h> Frame<'a, 'h> {
 
     /// Whether nothing but the step that takes it now needs the value of a variable.
     fn is_last(&self, variable: usize) -> bool {
-        let variable = &self.program.variables[variable];
-        variable.reads == 1 && !variable.assigned
+        self.variables.get(variable as u32).kind == Whose::AskedOnce
     }
 
     /// Whether the value of a cell is one that a variable has, and not only the step that takes it.
@@ -275,7 +297,6 @@ impl<'a, 'h> Frame<'a, 'h> {
     /// Any step that makes a string or a list, or asks the host.
     fn other(&mut self, step: Step, a: Cell, b: Cell, registers: &mut View<'_>) -> Result<Cell, Error> {
         let program = self.program;
-        let extra = || program.extra();
         let value = match step.code {
             Code::Copy => self.take(a)?,
             Code::Make => self.make(step.function.kind(), a)?,
@@ -286,13 +307,13 @@ impl<'a, 'h> Frame<'a, 'h> {
             Code::CallTwo => self.call_many(step, &[step.a, step.b], registers)?,
             Code::CallMany => self.call_many(step, program.many(step), registers)?,
             #[cfg(feature = "regex")]
-            Code::Replace => self.regex(Some(&extra().patterns[step.b as usize]), program.many(step), registers)?,
+            Code::Replace => self.regex(Some(program.pattern(step.b)), program.many(step), registers)?,
             Code::Custom => {
-                let value = extra().functions[step.b as usize].call(self.values().get(a, &mut spare()))?;
+                let value = program.rare().functions[step.b as usize].call(self.values().get(a, &mut spare()))?;
                 self.admit(value)?
             }
             Code::Late => {
-                let name = &*extra().late[step.b as usize];
+                let name = &*program.rare().late[step.b as usize];
                 // Not by `values`, since the host is called with it.
                 let values = Values { slots: self.slots, texts: &program.texts, kept: Some(&self.kept) };
                 let value = self.host.call(name, values.get(a, &mut spare()))?;
@@ -305,7 +326,7 @@ impl<'a, 'h> Frame<'a, 'h> {
                 self.assign_named(step, registers)?;
                 Value::Empty
             }
-            Code::Fail => return Err(extra().failures[step.b as usize].clone()),
+            Code::Fail => return Err(program.rare().failures[step.b as usize].clone()),
             // What is left is a string and what is added to it, or it to that.
             _ => self.concat(a, b)?,
         };
@@ -317,7 +338,7 @@ impl<'a, 'h> Frame<'a, 'h> {
         self.given = self.given.saturating_add(value.size());
         self.charge(value.clone_size())?;
         match &value {
-            Value::Tuple(values) if nests(values, self.program.setup.max_nesting) => Err(self.program.setup.too_deep()),
+            Value::Tuple(values) if nests(values, self.program.setup().max_nesting as usize) => Err(self.program.setup().too_deep()),
             _ => Ok(value),
         }
     }
@@ -402,9 +423,9 @@ impl<'a, 'h> Frame<'a, 'h> {
 
     fn tuple(&mut self, many: &[u32], registers: &View<'_>) -> Result<Value<'a>, Error> {
         let list = self.arguments(many, registers)?;
-        let setup = &self.program.setup;
+        let setup = self.program.setup();
         match &list {
-            Value::Tuple(values) if setup.deep && nests(values, setup.max_nesting) => Err(setup.too_deep()),
+            Value::Tuple(values) if setup.deep && nests(values, setup.max_nesting as usize) => Err(setup.too_deep()),
             _ => Ok(list),
         }
     }
@@ -453,7 +474,7 @@ impl<'a, 'h> Frame<'a, 'h> {
 
     /// Whether the host gets what is assigned to a variable at once. One that has a slot is this evaluation's own.
     fn is_told(&self, variable: u32) -> bool {
-        self.kept.through && self.program.variables[variable as usize].slot.is_none()
+        self.kept.through && self.variables.get(variable).kind != Whose::Slot
     }
 
     /// The value of a variable, which is the host's if it was not assigned to yet.
@@ -462,7 +483,8 @@ impl<'a, 'h> Frame<'a, 'h> {
         if cell.tag != Tag::Ask {
             return Ok(cell);
         }
-        let Some(value) = self.host.get(self.name(variable))? else { return Ok(Cell::UNSET) };
+        let name = self.program.name(self.variables.place(variable));
+        let Some(value) = self.host.get(name)? else { return Ok(Cell::UNSET) };
         let cell = Cell::of(&value, Tag::Kept, variable as usize);
         if cell.is_scalar() {
             // There is nothing in it to drop.
@@ -470,17 +492,17 @@ impl<'a, 'h> Frame<'a, 'h> {
             return Ok(cell);
         }
         self.admit_text(&value)?;
-        self.kept.put(variable, value, self.program.written);
+        self.kept.put(variable, value, || self.program.written());
         Ok(cell)
     }
 
     fn assign(&mut self, variable: u32, value: Cell, registers: &View<'_>) -> Result<Cell, Error> {
         let through = self.is_told(variable);
-        if through && !self.program.setup.untyped {
+        if through && !self.program.setup().untyped {
             if let Some(old) = self.host.type_of(self.name(variable))? {
                 keeps_type(old, self.values().get(value, &mut spare()))?;
             }
-        } else if !self.program.setup.untyped {
+        } else if !self.program.setup().untyped {
             let old = self.start(variable, registers)?;
             if old.is_set() {
                 let mut spare = spare();
@@ -505,15 +527,15 @@ impl<'a, 'h> Frame<'a, 'h> {
 
     fn assign_named(&mut self, step: Step, registers: &mut View<'_>) -> Result<(), Error> {
         let program = self.program;
-        let Named { operator, name, value } = program.extra().named[step.b as usize];
+        let Named { operator, name, value } = program.rare().named[step.b as usize];
         let (name, value) = (registers.get(name), registers.get(value));
         let name: Box<str> = self.values().get(name, &mut spare()).as_str()?.into();
-        if program.extra().fixed.contains(&name) {
+        if program.rare().fixed.contains(&name) {
             return Err(Error::ReadOnly);
         }
         // `old += value` works on the old value, in the register of this step.
-        let variable = program.variables.iter().position(|variable| variable.name == name).map(|at| at as u32);
-        let known = self.others.iter().position(|(other, _)| *other == name);
+        let variable = (0..program.named() as u32).find(|variable| self.name(*variable) == &*name);
+        let known = self.others().iter().position(|(other, _)| *other == name);
         let value = match operator {
             None => value,
             Some(operator) => {
@@ -521,7 +543,7 @@ impl<'a, 'h> Frame<'a, 'h> {
                     (Some(variable), _) if self.is_told(variable) => self.load_again(variable, registers)?,
                     (Some(variable), _) => self.load(variable, registers)?,
                     (_, Some(known)) => {
-                        let old = self.others[known].1.clone();
+                        let old = self.others()[known].1.clone();
                         self.charge(old.clone_size())?;
                         self.put(step.to, old)
                     }
@@ -541,18 +563,19 @@ impl<'a, 'h> Frame<'a, 'h> {
         }
         let value = self.take(value)?;
         let old = match known {
-            Some(known) => Some(self.others[known].1.type_of()),
+            Some(known) => Some(self.others()[known].1.type_of()),
             None => self.host_value(&name)?.map(|old| old.type_of()),
         };
-        if let (Some(old), false) = (old, program.setup.untyped) {
+        if let (Some(old), false) = (old, program.setup().untyped) {
             keeps_type(old, &value)?;
         }
         if self.kept.through {
             return self.store(&name, value).map(drop);
         }
+        let others = self.others.get_or_insert_with(Box::default);
         match known {
-            Some(known) => self.others[known].1 = value,
-            None => self.others.push((name, value)),
+            Some(known) => others[known].1 = value,
+            None => others.push((name, value)),
         }
         Ok(())
     }
@@ -714,7 +737,7 @@ impl<'a, 'h> Frame<'a, 'h> {
 
     #[cfg(feature = "regex")]
     fn pattern_room(&self) -> pattern::Room {
-        let Setup { max_built, max_held, .. } = self.program.setup;
+        let Setup { max_built, max_held, .. } = self.program.setup();
         pattern::Room { left: max_built.saturating_sub(self.built).min(max_held), max: max_built.min(max_held) }
     }
 

@@ -1,14 +1,17 @@
 //! A tree to the steps that evaluate it.
 
 use crate::builtin::Builtin;
-use crate::cell::{self, Cell, Few, Registers, Tag};
+use crate::cell::{self, Cell, Tag};
 use crate::error::{Error, Span};
 use crate::frame::fold;
+use crate::function::Function;
 use crate::members::Members;
-use crate::program::{Again, Code, Constants, Extra, Input, Named, Program, Setup, Step, Variable, FEW};
+use crate::program::{
+    Again, Asking, Code, Input, More, Named, Program, Rare, Reading, Setup, Sizes, Step, Variable, Whose, Words, MOST_REGISTERS,
+};
 use crate::settings::unknown;
 use crate::stack::Stack;
-use crate::token::{Binary, Lexer, Name, Piece, Source, Text};
+use crate::token::{Binary, Lexer, Name, Piece, Source, Text, MAX_TEXT};
 use crate::tree::{parse, Kind, Tree, Unary};
 use crate::value::Value;
 use crate::values::{spare, Values};
@@ -69,34 +72,21 @@ struct Visit {
     next: Option<u32>,
 }
 
-/// Names and a number for each. A few are compared one by one, and more are looked up.
-struct Table<'t> {
-    few: Vec<(&'t str, u32)>,
-    many: Option<HashMap<&'t str, u32>>,
-}
+/// How many variables are compared one by one. More are looked up.
+const FEW: usize = 16;
 
-impl<'t> Table<'t> {
-    fn new() -> Self {
-        Self { few: Vec::new(), many: None }
-    }
-
-    /// The number of a name. Of two with one name, that of the first.
-    fn get(&self, name: &str) -> Option<u32> {
-        let few = self.few.iter().find(|(known, _)| *known == name).map(|(_, number)| *number);
-        few.or_else(|| self.many.as_ref()?.get(name).copied())
-    }
-
-    fn add(&mut self, name: &'t str, number: u32) {
-        match self.few.len() < 16 {
-            true => self.few.push((name, number)),
-            false => drop(self.many.get_or_insert_with(HashMap::new).entry(name).or_insert(number)),
-        }
-    }
-}
-
-/// What is known about a variable at a step.
+/// A variable, and what is known about it at a step.
 #[derive(Clone, Copy, Default)]
-struct State {
+struct Known<'c> {
+    name: &'c str,
+    /// Where the name is, as in [`Variable`].
+    start: u32,
+    /// The slot it starts from, if the compiler was given its name.
+    slot: Option<u32>,
+    /// Whether the expression may assign to it.
+    assigned: bool,
+    /// How often the expression reads it.
+    reads: u32,
     /// Something may have given it a value, so that reading it is no mistake.
     given: bool,
     /// It has a value, whatever was skipped before.
@@ -115,7 +105,14 @@ pub(crate) struct Lower<'c> {
     /// The lexer that the names of a tree are in.
     lexer: Option<&'c Lexer<'c>>,
     setup: Setup,
-    extra: Extra,
+    functions: Vec<Function>,
+    late: Vec<Box<str>>,
+    named: Vec<Named>,
+    fixed: Vec<Box<str>>,
+    failures: Vec<Error>,
+    again: Vec<Again>,
+    /// The place of each step and then that of the end, if errors are to say it.
+    spans: Vec<Span>,
     /// Whether it also assigns to names that only an evaluation knows.
     any_assigned: bool,
     /// The slots of the compiler's names, made when there are many names and they are looked for often.
@@ -134,12 +131,13 @@ pub(crate) struct Lower<'c> {
     /// How many of them are loaded before the first step.
     loaded: usize,
     operands: Vec<u32>,
-    /// The names of the variables, and where each is in `variables`.
-    known: Table<'c>,
-    variables: Vec<Variable>,
-    states: Vec<State>,
+    variables: Stack<Known<'c>, 4>,
+    /// Where each is in `variables`, for all but the first [`FEW`], which are compared one by one.
+    many: Option<HashMap<&'c str, u32>>,
+    /// The names that are not in the text, as in [`Rare::names`].
+    apart: String,
     /// Where in `items` a variable was put that may be assigned to, and the number of the one before of the same
-    /// variable, as in [`State::waits`].
+    /// variable, as in [`Known::waits`].
     waits: Vec<(u32, u32)>,
     /// How many of the first items are no variables that may change.
     settled: usize,
@@ -147,9 +145,8 @@ pub(crate) struct Lower<'c> {
     /// may have other values for any name.
     tells: bool,
     told: u32,
-    again: Vec<Again>,
     /// The variables that are certain to have a value by now, in the order they became it.
-    certain: Vec<u32>,
+    certain: Stack<u32, 4>,
     /// The slots that are loaded before the first step, and how many of them are for no variable.
     inputs: Stack<Input, 8>,
     slots: u32,
@@ -191,7 +188,7 @@ pub(crate) fn compile(compiler: &Compiler<'_>, parts: &[Part<'_>]) -> Result<Pro
 #[inline(always)]
 fn straight(compiler: &Compiler<'_>, source: Source<'_>) -> Option<Program> {
     let mut lower = Lower::new(compiler, source, None);
-    let end = lower.direct(&mut Lexer::new(compiler, source))?;
+    let end = lower.direct(&mut Lexer::new(compiler, source)).filter(|_| lower.fits())?;
     Some(lower.program(end))
 }
 
@@ -216,9 +213,12 @@ fn by_tree(compiler: &Compiler<'_>, source: Source<'_>) -> Result<Program, Error
         }
     };
     if compiler.locate_errors {
-        lower.extra.spans.push(tree.span(root));
+        lower.spans.push(tree.span(root));
     }
-    Ok(lower.program(end))
+    match lower.fits() {
+        true => Ok(lower.program(end)),
+        false => Err(Error::TooLong(compiler.max_code_len)),
+    }
 }
 
 impl<'c> Lower<'c> {
@@ -231,12 +231,19 @@ impl<'c> Lower<'c> {
             setup: Setup {
                 max_built: compiler.max_built_bytes,
                 max_held: compiler.max_held_bytes,
-                max_nesting: compiler.max_nesting,
+                max_nesting: compiler.max_nesting.min(u32::MAX as usize) as u32,
                 untyped: compiler.untyped_variables,
                 joins: compiler.join_values,
                 deep: false,
+                reading: Reading { square: compiler.square_brackets, rust_numbers: compiler.rust_numbers, located: compiler.locate_errors },
             },
-            extra: Extra::default(),
+            functions: Vec::new(),
+            late: Vec::new(),
+            named: Vec::new(),
+            fixed: Vec::new(),
+            failures: Vec::new(),
+            again: Vec::new(),
+            spans: Vec::new(),
             any_assigned: false,
             names: HashMap::new(),
             looked: 0,
@@ -248,15 +255,14 @@ impl<'c> Lower<'c> {
             texts: Vec::new(),
             loaded: 0,
             operands: Vec::new(),
-            known: Table::new(),
-            variables: Vec::new(),
-            states: Vec::new(),
+            variables: Stack::new(Known::default()),
+            many: None,
+            apart: String::new(),
             waits: Vec::new(),
             settled: 0,
             tells: false,
             told: 0,
-            again: Vec::new(),
-            certain: Vec::new(),
+            certain: Stack::new(0),
             inputs: Stack::new(Input { slot: 0, to: 0 }),
             slots: 0,
             needs: 0,
@@ -271,6 +277,15 @@ impl<'c> Lower<'c> {
             #[cfg(feature = "regex")]
             patterns: Default::default(),
         }
+    }
+
+    /// Whether a program can have as many registers and places as this needs. A text of gigabytes may need more.
+    fn fits(&self) -> bool {
+        if self.source.text.len() + self.apart.len() > MAX_TEXT {
+            return false;
+        }
+        let written = (self.registers - self.first) as usize + self.variables.len();
+        written + self.slots as usize + self.constants.len() + self.source.slots.len() < MOST_REGISTERS as usize
     }
 
     /// What was compiled, which is taken out of this.
@@ -291,13 +306,8 @@ impl<'c> Lower<'c> {
             (step.to, step.a, step.b) = (register(step.to), register(step.a), register(step.b));
         }
         self.operands.iter_mut().for_each(|operand| *operand = register(*operand));
-        self.inputs.iter_mut().for_each(|input| input.to = register(input.to));
-        for named in &mut self.extra.named {
+        for named in &mut self.named {
             (named.name, named.value) = (register(named.name), register(named.value));
-        }
-        #[cfg(feature = "regex")]
-        {
-            self.extra.patterns = std::mem::take(&mut self.patterns.all);
         }
         if self.grown {
             for text in &mut self.texts {
@@ -306,32 +316,75 @@ impl<'c> Lower<'c> {
                 }
             }
         }
-        if self.searches {
-            let lists = self.texts.iter().enumerate();
-            let members = |(at, value): (usize, &Value<'_>)| Some((at, Members::of(value.as_tuple().ok()?)?));
-            self.extra.members = lists.filter_map(members).collect();
-        }
         let Source { text, slots } = self.source;
-        Program {
-            text: text.into(),
-            slots: slots.into(),
-            square: self.compiler.square_brackets,
-            rust_numbers: self.compiler.rust_numbers,
-            steps: (*self.steps).into(),
+        let texts = std::mem::take(&mut self.texts).into_boxed_slice();
+        let named = if self.variables.is_empty() { 0 } else { 2 * self.variables.len() + 1 };
+        let last = self.operands.len() + 2 * self.spans.len() + self.setup.len() + named;
+        let first = 2 * self.inputs.len() + 3 * (self.constants.len() + slots.len());
+        let mut words = Words::new(first + if last > 0 { last + 1 } else { 0 });
+        self.inputs.iter().for_each(|input| words.input(Input { to: register(input.to), ..*input }));
+        for (at, cell) in self.constants.iter().enumerate() {
+            words.constant(*cell, (at < self.loaded).then_some(constant + at as u32));
+        }
+        slots.iter().for_each(|(at, slot)| words.place(*at, *slot));
+        words.operands(&self.operands, &mut self.steps);
+        if self.compiler.locate_errors {
+            words.spans(&self.spans);
+        }
+        let sizes = Sizes {
+            inputs: self.inputs.len() as u32,
+            registers: constant + self.loaded as u32,
             end: register(end),
-            inputs: (*self.inputs).into(),
-            constants: ready(&self.constants, constant, self.loaded),
-            texts: std::mem::take(&mut self.texts).into(),
-            operands: std::mem::take(&mut self.operands).into(),
-            variables: std::mem::take(&mut self.variables).into(),
-            needs: self.needs as usize,
-            written: written as usize,
-            registers: constant as usize + self.loaded,
-            setup: self.setup,
-            extra: if self.extra.is_empty() { None } else { Some(Box::new(std::mem::take(&mut self.extra))) },
+            needs: self.needs,
+            deep: self.setup.deep,
+        };
+        words.setup(&self.setup);
+        words.variables(self.variables.iter().map(|variable| Variable {
+            start: variable.start,
+            end: variable.start + variable.name.len() as u32,
+            kind: match variable {
+                Known { slot: Some(_), .. } => Whose::Slot,
+                Known { assigned: true, .. } => Whose::Assigned,
+                Known { reads: 1, .. } => Whose::AskedOnce,
+                _ => Whose::Asked,
+            },
+        }));
+        let more = self.more(&texts);
+        Program::new(text.into(), (*self.steps).into(), words, texts, sizes, more)
+    }
+
+    /// What most expressions do not have.
+    #[inline]
+    fn more(&mut self, texts: &[Value<'static>]) -> More {
+        let no_names = self.late.is_empty() && self.apart.is_empty() && self.named.is_empty() && self.fixed.is_empty();
+        let is_rare = !no_names || !self.again.is_empty() || self.searches || !self.functions.is_empty() || !self.failures.is_empty();
+        More {
+            #[cfg(feature = "regex")]
+            patterns: std::mem::take(&mut self.patterns.all).into(),
             floats: OnceLock::new(),
-            again: std::mem::take(&mut self.again).into(),
-            asking: OnceLock::new(),
+            rare: if is_rare { self.rare(texts) } else { None },
+        }
+    }
+
+    #[cold]
+    fn rare(&mut self, texts: &[Value<'static>]) -> Option<Box<Rare>> {
+        let find = |(at, value): (usize, &Value<'_>)| Some((at, Members::of(value.as_tuple().ok()?)?));
+        let members = texts.iter().enumerate().filter(|_| self.searches).filter_map(find).collect();
+        let again = std::mem::take(&mut self.again).into_boxed_slice();
+        let rare = Rare {
+            functions: std::mem::take(&mut self.functions).into(),
+            late: std::mem::take(&mut self.late).into(),
+            names: std::mem::take(&mut self.apart).into(),
+            named: std::mem::take(&mut self.named).into(),
+            fixed: std::mem::take(&mut self.fixed).into(),
+            failures: std::mem::take(&mut self.failures).into(),
+            members,
+            asking: if again.is_empty() { None } else { Some(Box::new(Asking { again, program: OnceLock::new() })) },
+        };
+        if rare.is_empty() {
+            None
+        } else {
+            Some(Box::new(rare))
         }
     }
 
@@ -344,7 +397,7 @@ impl<'c> Lower<'c> {
     fn check(&mut self, tree: &Tree) -> Result<(), Error> {
         let known = |name: &str| {
             let slot = || self.compiler.names.contains(&name) || self.constant_of(name).is_some();
-            self.known.get(name).is_some() || slot() || self.compiler.late_names.contains(&name)
+            self.known(name).is_some() || slot() || self.compiler.late_names.contains(&name)
         };
         match self.lexer {
             Some(lexer) => self.compiler.mistakes(tree, lexer, known),
@@ -517,9 +570,10 @@ impl<'c> Lower<'c> {
         let Some(branch) = self.branches.last() else { return };
         self.steps[branch.skip].b = here as u32;
         // What was assigned to in the part may not have been.
-        for variable in self.certain.drain(branch.certain..) {
-            self.states[variable as usize].certain = false;
+        for variable in &self.certain[branch.certain..] {
+            self.variables[*variable as usize].certain = false;
         }
+        self.certain.truncate(branch.certain);
         if last {
             self.branches.pop();
         }
@@ -593,7 +647,7 @@ impl<'c> Lower<'c> {
                     }
                 }
             }
-            self.extra.fixed = self
+            self.fixed = self
                 .compiler
                 .constants
                 .iter()
@@ -612,7 +666,7 @@ impl<'c> Lower<'c> {
         for node in &mut tree.nodes {
             let Kind::Read(name) = node.kind else { continue };
             let name = self.name(name);
-            let variable = match self.known.get(name) {
+            let variable = match self.known(name) {
                 Some(variable) => variable,
                 None => match self.slot_of(name) {
                     Some(slot) => {
@@ -636,24 +690,40 @@ impl<'c> Lower<'c> {
 
     /// The number of the variable of this name, which starts from its slot if it was given one.
     pub(crate) fn variable(&mut self, name: &'c str, assigned: bool) -> u32 {
-        if let Some(variable) = self.known.get(name) {
+        if let Some(variable) = self.known(name) {
             return variable;
         }
         let slot = self.slot_of(name);
         // What a caller has for it can be a list of any depth.
         self.setup.deep |= slot.is_none();
         let variable = self.variables.len() as u32;
-        self.known.add(name, variable);
-        self.variables.push(Variable { name: name.into(), slot, assigned, reads: 0 });
+        if variable as usize >= FEW {
+            self.many.get_or_insert_with(HashMap::new).insert(name, variable);
+        }
+        let start = self.start_of(name);
         let given = slot.is_some() || self.any_assigned || self.compiler.late_names.contains(&name);
-        self.states.push(State { given, certain: slot.is_some(), seen: None, read: false, waits: 0 });
+        self.variables.push(Known { name, start, slot, assigned, given, certain: slot.is_some(), ..Known::default() });
         variable
+    }
+
+    /// Where a name is in the text, or behind it if it is not in there, as one with a comment in it is not. If this is
+    /// too large, [`Lower::fits`] says so.
+    fn start_of(&mut self, name: &str) -> u32 {
+        let text = self.source.text;
+        // Most names are a part of the text, and so is the memory they are in.
+        let start = (name.as_ptr() as usize).wrapping_sub(text.as_ptr() as usize);
+        if text.get(start..start.saturating_add(name.len())) == Some(name) {
+            return start as u32;
+        }
+        self.apart.push_str(name);
+        (text.len() + self.apart.len() - name.len()) as u32
     }
 
     /// The first time that a variable is needed, so is the slot it starts from.
     fn read_slot(&mut self, variable: u32) {
-        if let (Some(slot), false) = (self.variables[variable as usize].slot, self.states[variable as usize].read) {
-            self.states[variable as usize].read = true;
+        let known = &mut self.variables[variable as usize];
+        if let (Some(slot), false) = (known.slot, known.read) {
+            known.read = true;
             self.inputs.push(Input { slot, to: variable });
             self.needs = self.needs.max(slot + 1);
         }
@@ -661,10 +731,10 @@ impl<'c> Lower<'c> {
 
     /// From here on, up to the end of the branch, a variable has a value.
     fn set_certain(&mut self, variable: u32) {
-        let state = &mut self.states[variable as usize];
-        state.given = true;
-        if !state.certain {
-            state.certain = true;
+        let known = &mut self.variables[variable as usize];
+        known.given = true;
+        if !known.certain {
+            known.certain = true;
             self.certain.push(variable);
         }
     }
@@ -672,15 +742,15 @@ impl<'c> Lower<'c> {
     /// Emit what makes sure that a variable has a value, unless that is certain.
     fn load(&mut self, variable: u32) -> Result<(), Error> {
         self.read_slot(variable);
-        if !self.states[variable as usize].given && self.compiler.strict {
-            return Err(unknown(&self.variables[variable as usize].name));
+        if !self.variables[variable as usize].given && self.compiler.strict {
+            return Err(unknown(self.variables[variable as usize].name));
         }
-        if !self.states[variable as usize].certain {
+        if !self.variables[variable as usize].certain {
             self.step(Code::Load, variable, None, None);
             // Something can have given it a value only if this step does not fail.
-            let given = self.states[variable as usize].given;
+            let given = self.variables[variable as usize].given;
             self.set_certain(variable);
-            self.states[variable as usize].given = given;
+            self.variables[variable as usize].given = given;
         }
         self.see(variable);
         Ok(())
@@ -688,7 +758,7 @@ impl<'c> Lower<'c> {
 
     /// Whether the value of a variable may change, by the expression or by a store.
     fn changes(&self, variable: u32) -> bool {
-        let Variable { assigned, slot, .. } = self.variables[variable as usize];
+        let Known { assigned, slot, .. } = self.variables[variable as usize];
         assigned || self.tells && slot.is_none()
     }
 
@@ -704,12 +774,12 @@ impl<'c> Lower<'c> {
         }
         // What is only read in a branch may still have to be when the branch is skipped.
         if !stale || self.branches.is_empty() {
-            self.states[variable as usize].seen = Some(self.told);
+            self.variables[variable as usize].seen = Some(self.told);
         }
     }
 
     fn is_stale(&self, variable: u32) -> bool {
-        self.states[variable as usize].seen.is_some_and(|seen| seen != self.told)
+        self.variables[variable as usize].seen.is_some_and(|seen| seen != self.told)
     }
 
     /// Something was assigned: to this variable, or to one that only an evaluation knows.
@@ -720,16 +790,16 @@ impl<'c> Lower<'c> {
         self.told += 1;
         if let Some(variable) = variable {
             // A store is asked for it at once.
-            let was = self.states[variable as usize].seen;
+            let was = self.variables[variable as usize].seen;
             if self.branches.is_empty() || was.map_or(true, |was| was == self.told - 1) {
-                self.states[variable as usize].seen = Some(self.told);
+                self.variables[variable as usize].seen = Some(self.told);
             }
         }
     }
 
     /// Copy a variable to a register for each time that it waits to be read, but for the last `but` items.
     fn keep_waiting(&mut self, variable: u32, but: usize) {
-        let mut waits = std::mem::take(&mut self.states[variable as usize].waits);
+        let mut waits = std::mem::take(&mut self.variables[variable as usize].waits);
         while let Some((at, before)) = waits.checked_sub(1).map(|waits| self.waits[waits as usize]) {
             if (at as usize) < self.items.len() - but && matches!(self.items[at as usize], Item::Variable(there) if there == variable) {
                 self.keep_one(at as usize, variable);
@@ -990,30 +1060,17 @@ impl<'c> Lower<'c> {
             values.swap_remove(0)
         } else {
             let (constants, texts) = split(values);
-            fold(
-                step,
-                &Program {
-                    text: Box::default(),
-                    slots: Box::default(),
-                    square: false,
-                    rust_numbers: false,
-                    steps: Box::default(),
-                    end: 0,
-                    inputs: Box::default(),
-                    constants: Constants::Many(constants.into(), n),
-                    texts,
-                    operands: (1..=n as u32).collect(),
-                    variables: Box::default(),
-                    needs: 0,
-                    written: 1,
-                    registers: 1 + n,
-                    setup: self.setup,
-                    extra: None,
-                    floats: OnceLock::new(),
-                    again: Box::default(),
-                    asking: OnceLock::new(),
-                },
-            )?
+            let mut words = Words::new(4 * n + 1);
+            constants.iter().zip(1..).for_each(|(cell, to)| words.constant(*cell, Some(to)));
+            let mut step = step;
+            if step.code.takes_any() {
+                step.a = 0;
+                words.operands(&(1..=n as u32).collect::<Vec<_>>(), std::slice::from_mut(&mut step));
+            }
+            let sizes = Sizes { inputs: 0, registers: 1 + n as u32, end: 0, needs: 0, deep: self.setup.deep };
+            // There are no places of steps in this one.
+            words.setup(&Setup { reading: Reading::default(), ..self.setup });
+            fold(step, &Program::new(Box::default(), Box::default(), words, texts, sizes, More::default()))?
         };
         self.push_constant(value);
         Ok(())
@@ -1042,7 +1099,7 @@ impl<'c> Lower<'c> {
     fn add(&mut self, step: Step) {
         self.steps.push(step);
         if self.compiler.locate_errors {
-            self.extra.spans.push(self.at);
+            self.spans.push(self.at);
         }
     }
 
@@ -1056,8 +1113,8 @@ impl<'c> Lower<'c> {
 
     /// Add a step that always fails.
     fn fail(&mut self, error: Error) {
-        self.extra.failures.push(error);
-        self.step_with(Code::Fail, 0, None, self.extra.failures.len() as u32 - 1);
+        self.failures.push(error);
+        self.step_with(Code::Fail, 0, None, self.failures.len() as u32 - 1);
     }
 
     #[inline]
@@ -1128,12 +1185,18 @@ impl<'c> Lower<'c> {
 
     /// Leave the value of a variable for a step, which has it from its own register.
     pub(crate) fn read_variable(&mut self, variable: u32) -> Result<(), Error> {
+        let known = &mut self.variables[variable as usize];
+        known.reads += 1;
+        // Most have a value by now that nothing changes.
+        if known.certain && known.slot.is_none() && !known.assigned && !self.tells {
+            self.items.push(Item::Variable(variable));
+            return Ok(());
+        }
         self.load(variable)?;
-        self.variables[variable as usize].reads += 1;
         if self.changes(variable) {
             self.settled = self.settled.min(self.items.len());
-            let state = &mut self.states[variable as usize];
-            self.waits.push((self.items.len() as u32, std::mem::replace(&mut state.waits, self.waits.len() as u32 + 1)));
+            let known = &mut self.variables[variable as usize];
+            self.waits.push((self.items.len() as u32, std::mem::replace(&mut known.waits, self.waits.len() as u32 + 1)));
         }
         self.items.push(Item::Variable(variable));
         Ok(())
@@ -1142,7 +1205,11 @@ impl<'c> Lower<'c> {
     /// The number of a variable that there is.
     #[inline]
     pub(crate) fn known(&self, name: &str) -> Option<u32> {
-        self.known.get(name)
+        if self.variables.is_empty() {
+            return None;
+        }
+        let few = self.variables.iter().take(FEW).position(|known| known.name == name);
+        few.map(|at| at as u32).or_else(|| self.many.as_ref()?.get(name).copied())
     }
 
     pub(crate) fn push_text(&mut self, text: Text) {
@@ -1180,14 +1247,14 @@ impl<'c> Lower<'c> {
 
     /// Call the caller's function at this place in the compiler's list.
     pub(crate) fn call_custom(&mut self, function: usize) {
-        self.extra.functions.push(self.compiler.functions[function].clone());
-        self.call_other(Code::Custom, self.extra.functions.len());
+        self.functions.push(self.compiler.functions[function].clone());
+        self.call_other(Code::Custom, self.functions.len());
     }
 
     /// Call a function that is looked up at each evaluation.
     pub(crate) fn call_late(&mut self, name: &str) {
-        self.extra.late.push(name.into());
-        self.call_other(Code::Late, self.extra.late.len());
+        self.late.push(name.into());
+        self.call_other(Code::Late, self.late.len());
     }
 
     /// Call a function that is not the language's: number `count` of its kind, from one.
@@ -1205,13 +1272,13 @@ impl<'c> Lower<'c> {
         if name.is_some_and(|name| self.constant_of(name).is_some()) {
             return Err(Error::ReadOnly);
         }
-        let Some(variable) = name.and_then(|name| self.known.get(name)) else {
+        let Some(variable) = name.and_then(|name| self.known(name)) else {
             self.keep_all(2);
             let (value, name) = (self.many(1), self.many(1));
             let [value, name] = [value, name].map(|at| self.operands[at as usize]);
             self.operands.truncate(self.operands.len() - 2);
-            self.extra.named.push(Named { operator, name, value });
-            self.step_with(Code::AssignNamed, self.next(), None, self.extra.named.len() as u32 - 1);
+            self.named.push(Named { operator, name, value });
+            self.step_with(Code::AssignNamed, self.next(), None, self.named.len() as u32 - 1);
             self.registers = self.registers.max(self.next() + 1);
             self.tell(None);
             self.push_cell(Cell::EMPTY);
@@ -1251,16 +1318,6 @@ impl<'c> Lower<'c> {
             self.slots += 1;
         }
     }
-}
-
-/// The constants as an evaluation wants them. The first `loaded` of them have the registers from `first` on.
-fn ready(cells: &[Cell], first: u32, loaded: usize) -> Constants {
-    if first as usize + loaded > FEW || cells.len() > loaded {
-        return Constants::Many(cells.into(), loaded);
-    }
-    let mut registers = Few::new();
-    cells.iter().zip(first..).for_each(|(cell, to)| registers.set(to, *cell));
-    Constants::Few(registers)
 }
 
 /// The cells of some constants, and those of them that are strings and lists.

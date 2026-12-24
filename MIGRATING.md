@@ -342,6 +342,7 @@ assert_eq!(rewrite(Expr::new("1 + len(x)")?.syntax().root()), Err("not allowed: 
 | `as_fixed_len_tuple(2)` | `as_array::<2>()` |
 | `as_ranged_len_tuple(1..=3)` | `match value.as_tuple()? { [a] => …, [a, rest @ ..] => …, … }` |
 | `str_from()` | `value.to_text()` |
+| `i64::try_from(value)`, `f64::try_from(value)` and so on | the same, but `f64` takes an integer too; `value.as_float()` does not |
 | `IntType`, `FloatType`, `TupleType`, `EmptyType` | `i64`, `f64`, `Vec<Value>`, `()` |
 | `EMPTY_VALUE` | `Value::Empty` |
 

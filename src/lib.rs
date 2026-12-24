@@ -341,7 +341,7 @@ impl Expr {
         let value = value.into_owned();
         let more: Vec<_> = more.into_iter().map(|(to, value)| (to, value.into_owned())).collect();
         let mut set = |to: Assigned, value| match &to {
-            Assigned::Variable(variable) => store.set(&self.0.variables[*variable].name, value),
+            Assigned::Variable(variable) => store.set(self.0.name(self.0.variables().place(*variable as u32)), value),
             Assigned::Name(name) => store.set(name, value),
         };
         set(to, value)?;

@@ -40,9 +40,9 @@ impl<'de> Deserialize<'de> for Value<'static> {
 /// error.
 impl Serialize for Expr {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self.0.slots.is_empty() {
-            true => serializer.serialize_str(self.text()),
-            false => Err(ser::Error::custom("an expression with slots cannot be written")),
+        match self.0.has_places() {
+            false => serializer.serialize_str(self.text()),
+            true => Err(ser::Error::custom("an expression with slots cannot be written")),
         }
     }
 }

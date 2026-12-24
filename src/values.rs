@@ -2,6 +2,7 @@
 
 use crate::cell::{Cell, Tag};
 use crate::value::Value;
+use std::borrow::Cow;
 use std::mem::ManuallyDrop;
 
 /// Where a number or a boolean is put that has to be a [`Value`] for a moment. There is nothing in it to
@@ -28,6 +29,12 @@ impl<'a> Kept<'a> {
         Self { through, at: 0, one: Value::Empty, more: Vec::new() }
     }
 
+    /// Whether it has no memory: there is nothing in it, or only a string of someone else.
+    #[inline]
+    pub(crate) fn is_free(&self) -> bool {
+        matches!(self.one, Value::Empty | Value::String(Cow::Borrowed(_))) && self.more.capacity() == 0
+    }
+
     #[inline]
     pub(crate) fn get(&self, at: u32) -> &Value<'a> {
         match self.at == at {
@@ -36,8 +43,8 @@ impl<'a> Kept<'a> {
         }
     }
 
-    /// Keep a value for register `at`. There are `registers` that may have one.
-    pub(crate) fn put(&mut self, at: u32, value: Value<'a>, registers: usize) {
+    /// Keep a value for register `at`. `registers` says how many may have one.
+    pub(crate) fn put(&mut self, at: u32, value: Value<'a>, registers: impl FnOnce() -> usize) {
         // The place of the one is free once it was taken.
         if self.at == at || matches!(self.one, Value::Empty) {
             if self.at != at && !self.more.is_empty() {
@@ -47,7 +54,7 @@ impl<'a> Kept<'a> {
             return;
         }
         if self.more.is_empty() {
-            self.more.resize_with(registers, || Value::Empty);
+            self.more.resize_with(registers(), || Value::Empty);
         }
         self.more[at as usize] = value;
     }

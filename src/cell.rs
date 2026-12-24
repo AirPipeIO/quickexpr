@@ -33,6 +33,23 @@ pub(crate) struct Cell {
     pub bits: u64,
 }
 
+impl Tag {
+    /// The one with the number that the lowest three bits are. No constant has another.
+    #[inline(always)]
+    pub(crate) fn of(bits: u32) -> Self {
+        match bits & 7 {
+            0 => Tag::Float,
+            1 => Tag::Int,
+            2 => Tag::Boolean,
+            3 => Tag::Empty,
+            4 => Tag::Slot,
+            5 => Tag::Constant,
+            6 => Tag::Kept,
+            _ => Tag::Unset,
+        }
+    }
+}
+
 impl Cell {
     pub(crate) const EMPTY: Cell = Cell { tag: Tag::Empty, bits: 0 };
     pub(crate) const UNSET: Cell = Cell { tag: Tag::Unset, bits: 0 };
