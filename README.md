@@ -32,7 +32,7 @@ It is for expressions that arrive while a program runs: rules in a settings file
 pricing formula, a filter in a request. It is made by [Air Pipe](https://airpipe.io), the unified backend
 for APIs, workflow automation and AI agents.
 
-- **Compiled once.** Evaluating `age >= 18` takes some 50 ns, and strings are borrowed, not copied. See
+- **Compiled once.** Evaluating `age >= 18` takes some 30 ns, and strings are borrowed, not copied. See
   [Speed](#speed).
 - **Values stay values.** A slot holds one operand of one type, whatever text is in it.
 - **Safe with expressions from strangers.** Size, stack and memory are bounded, and nothing in the
@@ -320,19 +320,19 @@ evaluating takes more stack for a longer or a deeper expression.
 
 ## Speed
 
-On one core of an Intel Xeon E5-2699 v4:
+On one core of an AMD EPYC 9J14:
 
 | | evalexpr 14.0.0 | quickexpr | Faster |
 |---|---|---|---|
-| Evaluate `age >= 18` | 192 ns | 48 ns | 4.0x |
-| Evaluate `round(price * 1.1 * 100) / 100` | 453 ns | 65 ns | 7.0x |
-| Evaluate `role == "admin" \|\| role == "editor" && owner` | 399 ns | 93 ns | 4.3x |
-| Evaluate 150 operands with 4 variables | 21,536 ns | 1,243 ns | 17.3x |
-| Match an email address with a regular expression | 27,254 ns | 120 ns | 226x |
-| Compile `age >= 18` | 871 ns | 426 ns | 2.0x |
-| Compile `round(price * 1.1 * 100) / 100` | 2,734 ns | 825 ns | 3.3x |
+| Evaluate `age >= 18` | 105 ns | 27 ns | 3.9x |
+| Evaluate `round(price * 1.1 * 100) / 100` | 271 ns | 40 ns | 6.8x |
+| Evaluate `role == "admin" \|\| role == "editor" && owner` | 227 ns | 55 ns | 4.2x |
+| Evaluate 150 operands with 4 variables | 11,419 ns | 1,216 ns | 9.4x |
+| Match an email address with a regular expression | 14,553 ns | 73 ns | 199x |
+| Compile `age >= 18` | 513 ns | 217 ns | 2.4x |
+| Compile `round(price * 1.1 * 100) / 100` | 1,639 ns | 404 ns | 4.1x |
 
-Over all the expressions measured, evaluating is 6.6 times as fast and compiling 2.6 times (geometric means, without the
+Over all the expressions measured, evaluating is 6.3 times as fast and compiling 3.0 times (geometric means, without the
 regular expression). evalexpr also compiles once here, and is given its values in the fastest way we found. Its regular
 expressions are compiled at every evaluation, and quickexpr's once.
 
@@ -341,18 +341,18 @@ numbers:
 
 | | `x * 2 + 1` | `(a + b) * c - d / 2` | `age >= 18` | `age >= 18 && country == "AU"` |
 |---|---:|---:|---:|---:|
-| quickexpr | 53 | 73 | 36 | 69 |
-| quickexpr, by name | 116 | 293 | 104 | 190 |
-| quickexpr, floats | 16 | 23 | - | - |
-| quickexpr, columns | 1.3 | 3.9 | - | - |
-| evalexpr | 396 | 888 | 272 | 509 |
-| fasteval | 25 | 92 | - | - |
-| fasteval, `unsafe-vars` | 16 | 42 | - | - |
-| meval | 33 | 72 | - | - |
-| exmex | 33 | 44 | - | - |
-| rhai | 281 | 614 | 216 | 427 |
-| cel | 207 | 567 | 283 | 526 |
-| zen-expression | 244 | 435 | 100 | 189 |
+| quickexpr | 19 | 42 | 18 | 37 |
+| quickexpr, by name | 78 | 182 | 73 | 108 |
+| quickexpr, floats | 8.8 | 14 | - | - |
+| quickexpr, columns | 0.8 | 2.0 | - | - |
+| evalexpr | 221 | 519 | 158 | 319 |
+| fasteval | 13 | 53 | - | - |
+| fasteval, `unsafe-vars` | 8.2 | 20 | - | - |
+| meval | 19 | 45 | - | - |
+| exmex | 27 | 30 | - | - |
+| rhai | 188 | 373 | 142 | 254 |
+| cel | 137 | 400 | 173 | 303 |
+| zen-expression | 175 | 297 | 63 | 118 |
 
 `eval` takes values of any type, `eval_with` looks them up by name, `eval_floats` takes floats, and `eval_columns` a
 thousand rows at once, of which this is one. [compare/](compare/README.md) has every number, compiling and memory, the
