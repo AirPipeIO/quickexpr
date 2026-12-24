@@ -80,7 +80,8 @@ builtins! {
     Sin "math::sin" Float(f64::sin),
     Asin "math::asin" Float(f64::asin),
     Sinh "math::sinh" Float(f64::sinh),
-    Asinh "math::asinh" Float(f64::asinh),
+    // Rust gives -0.0 for 0.0 on x86_64-pc-windows-gnu
+    Asinh "math::asinh" Float(|x| if x == 0.0 { x } else { x.asinh() }),
     Tan "math::tan" Float(f64::tan),
     Atan "math::atan" Float(f64::atan),
     Tanh "math::tanh" Float(f64::tanh),
