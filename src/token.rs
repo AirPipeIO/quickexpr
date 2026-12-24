@@ -104,7 +104,7 @@ impl<'t> Source<'t> {
     /// The source of an expression in parts. More than one are put together in `text` and `slots`.
     pub(crate) fn new(parts: &'t [Part<'_>], text: &'t mut String, slots: &'t mut Vec<(u32, u32)>) -> Result<Self, Error> {
         if let [Part::Text(text)] = parts {
-            return Source { text, slots: &[] }.checked();
+            return Self::plain(text);
         }
         text.reserve(parts.iter().map(|part| if let Part::Text(text) = part { text.len() } else { 0 }).sum());
         for part in parts {
@@ -117,6 +117,11 @@ impl<'t> Source<'t> {
             }
         }
         Source { text, slots }.checked()
+    }
+
+    /// The source of an expression without slots.
+    pub(crate) fn plain(text: &'t str) -> Result<Self, Error> {
+        Source { text, slots: &[] }.checked()
     }
 
     fn checked(self) -> Result<Self, Error> {

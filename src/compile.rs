@@ -231,7 +231,11 @@ impl<'c> Lower<'c> {
         for named in &mut self.extra.named {
             (named.name, named.value) = (register(named.name), register(named.value));
         }
+        let Source { text, slots } = self.lexer.source;
         Program {
+            text: text.into(),
+            slots: slots.into(),
+            square: self.compiler.square_brackets,
             steps: (*self.steps).into(),
             end: register(end),
             inputs: (*self.inputs).into(),
@@ -252,7 +256,7 @@ impl<'c> Lower<'c> {
     fn check(&mut self, tree: &Tree) -> Result<(), Error> {
         let known = |name: &str| {
             let slot = || self.compiler.names.contains(&name);
-            self.compiler.late_names || self.is_assigned(name) || slot()
+            self.is_assigned(name) || slot() || self.compiler.late_names.contains(&name)
         };
         self.compiler.check(tree, self.lexer, known)
     }
@@ -507,7 +511,7 @@ impl<'c> Lower<'c> {
         let slot = self.slot_of(name);
         self.assigned.add(name, self.variables.len() as u32);
         self.variables.push(Variable { name: name.into(), slot });
-        let given = slot.is_some() || self.any_assigned || self.compiler.late_names;
+        let given = slot.is_some() || self.any_assigned || self.compiler.late_names.contains(&name);
         self.states.push(State { given, certain: slot.is_some(), read: false });
     }
 
@@ -781,6 +785,9 @@ impl<'c> Lower<'c> {
         } else {
             let (constants, texts) = split(values);
             fold(step, &Program {
+                text: Box::default(),
+                slots: Box::default(),
+                square: false,
                 steps: Box::default(),
                 end: 0,
                 inputs: Box::default(),

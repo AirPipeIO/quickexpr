@@ -80,7 +80,7 @@ impl Compiler<'_> {
             };
             let checked = match node.kind {
                 Kind::Read(name) if !known(lexer.name(name)) => Err(unknown(lexer.name(name))),
-                Kind::Call(name) if !self.late_names && self.builtin(lexer.name(name)).is_none() => {
+                Kind::Call(name) if self.builtin(lexer.name(name)).is_none() && !self.late_names.contains(&lexer.name(name)) => {
                     Err(Error::UnknownFunction(lexer.name(name).into()))
                 }
                 Kind::Assign(_) if self.read_only => Err(Error::ReadOnly),

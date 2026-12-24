@@ -1,3 +1,4 @@
+use crate::convert::{FromValue, ToValue};
 use crate::error::Error;
 use crate::value::Value;
 use std::fmt;
@@ -48,6 +49,37 @@ impl Function {
         Self { name: name.into().into(), call: Arc::new(call) }
     }
 
+    /// A function of typed arguments, up to eight of them, and the name that expressions call it by.
+    ///
+    /// An argument of the wrong type, or one too many or too few, is an error of the evaluation. The types are
+    /// those that are [`FromValue`](crate::FromValue), and `&str` and `&Value`, which copy nothing. A `Vec`
+    /// as the only argument takes any number of them, from two on. The result is anything that is
+    /// [`ToValue`](crate::ToValue), or a `Result` of it, whose error can be text.
+    ///
+    /// ```
+    /// use quickexpr::{Compiler, Function};
+    ///
+    /// let functions = [
+    ///     Function::typed("with_tax", |price: f64, rate: f64| price * (1.0 + rate)),
+    ///     Function::typed("starts_with", |text: &str, start: &str| text.starts_with(start)),
+    ///     Function::typed("mean", |numbers: Vec<f64>| numbers.iter().sum::<f64>() / numbers.len() as f64),
+    ///     Function::typed("rate", |currency: &str| match currency {
+    ///         "EUR" => Ok(1.25),
+    ///         _ => Err("no such currency"),
+    ///     }),
+    /// ];
+    /// let compiler = Compiler::new().functions(&functions);
+    /// assert_eq!(compiler.compile("with_tax(10, 0.5) * rate \"EUR\"")?.eval(&[])?, 18.75.into());
+    /// assert_eq!(compiler.compile("mean(1, 2, 6)")?.eval(&[])?, 3.0.into());
+    ///
+    /// let error = compiler.compile("starts_with(\"a\", 1)")?.eval(&[]).unwrap_err();
+    /// assert_eq!(error.to_string(), "Expected a Value::String, but got Int(1).");
+    /// # Ok::<(), quickexpr::Error>(())
+    /// ```
+    pub fn typed<Arguments>(name: impl Into<String>, call: impl TypedFunction<Arguments>) -> Self {
+        Self::new(name, move |argument| call.call(argument))
+    }
+
     /// The name that expressions call it by.
     pub fn name(&self) -> &str {
         &self.name
@@ -63,3 +95,103 @@ impl fmt::Debug for Function {
         f.debug_tuple("Function").field(&self.name).finish()
     }
 }
+
+/// A function or closure that [`Function::typed`] takes. `Arguments` is a tuple of their types, which the
+/// compiler finds.
+pub trait TypedFunction<Arguments>: Send + Sync + 'static {
+    /// Take the argument of a call apart, and call the function.
+    fn call(&self, argument: &Value<'_>) -> Result<Value<'static>, Error>;
+}
+
+/// The type of an argument.
+pub trait Argument {
+    /// The same type, borrowed from a value.
+    type Of<'v>;
+    /// Take it from the value.
+    fn of<'v>(value: &'v Value<'_>) -> Result<Self::Of<'v>, Error>;
+}
+
+impl<T: FromValue> Argument for T {
+    type Of<'v> = T;
+    fn of<'v>(value: &'v Value<'_>) -> Result<T, Error> {
+        T::from_value(value)
+    }
+}
+
+impl Argument for &'static str {
+    type Of<'v> = &'v str;
+    fn of<'v>(value: &'v Value<'_>) -> Result<&'v str, Error> {
+        value.as_str()
+    }
+}
+
+impl Argument for &'static Value<'static> {
+    type Of<'v> = &'v Value<'v>;
+    fn of<'v>(value: &'v Value<'_>) -> Result<&'v Value<'v>, Error> {
+        Ok(value)
+    }
+}
+
+/// What a function gives.
+pub trait Outcome {
+    /// The value, or the error.
+    fn outcome(self) -> Result<Value<'static>, Error>;
+}
+
+impl<T: ToValue> Outcome for T {
+    fn outcome(self) -> Result<Value<'static>, Error> {
+        Ok(self.into_value())
+    }
+}
+
+impl<T: ToValue, E: Into<Error>> Outcome for Result<T, E> {
+    fn outcome(self) -> Result<Value<'static>, Error> {
+        self.map(T::into_value).map_err(E::into)
+    }
+}
+
+impl<F, R> TypedFunction<()> for F
+where
+    F: Fn() -> R + Send + Sync + 'static,
+    R: Outcome,
+{
+    fn call(&self, argument: &Value<'_>) -> Result<Value<'static>, Error> {
+        argument.as_empty()?;
+        self().outcome()
+    }
+}
+
+impl<F, R, A> TypedFunction<(A,)> for F
+where
+    F: Fn(A) -> R + for<'v> Fn(A::Of<'v>) -> R + Send + Sync + 'static,
+    A: Argument,
+    R: Outcome,
+{
+    fn call(&self, argument: &Value<'_>) -> Result<Value<'static>, Error> {
+        self(A::of(argument)?).outcome()
+    }
+}
+
+macro_rules! typed {
+    ($($type:ident $name:ident),*) => {
+        impl<F, R, $($type),*> TypedFunction<($($type,)*)> for F
+        where
+            F: Fn($($type),*) -> R + for<'v> Fn($($type::Of<'v>),*) -> R + Send + Sync + 'static,
+            $($type: Argument,)*
+            R: Outcome,
+        {
+            fn call(&self, argument: &Value<'_>) -> Result<Value<'static>, Error> {
+                let [$($name),*] = argument.as_array()?;
+                self($($type::of($name)?),*).outcome()
+            }
+        }
+    };
+}
+
+typed!(A a, B b);
+typed!(A a, B b, C c);
+typed!(A a, B b, C c, D d);
+typed!(A a, B b, C c, D d, E e);
+typed!(A a, B b, C c, D d, E e, G g);
+typed!(A a, B b, C c, D d, E e, G g, H h);
+typed!(A a, B b, C c, D d, E e, G g, H h, I i);

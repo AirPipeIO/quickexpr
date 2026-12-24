@@ -7,10 +7,12 @@
 
 use crate::builtin::Builtin;
 use crate::cell::{Cell, Few, Registers};
-use crate::floats::Floats;
+use crate::compiler::Compiler;
 use crate::error::{Error, Span};
+use crate::floats::Floats;
 use crate::function::Function;
-use crate::token::Binary;
+use crate::identifier::{identifiers, Identifier};
+use crate::token::{Binary, Source};
 use crate::value::Value;
 use crate::MAX_NESTING;
 use std::sync::OnceLock;
@@ -239,6 +241,11 @@ pub(crate) enum Constants {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Program {
+    /// What it was compiled from: the text, where the slots are in it, and whether square brackets are more
+    /// than parts of names.
+    pub text: Box<str>,
+    pub slots: Box<[(u32, u32)]>,
+    pub square: bool,
     pub steps: Box<[Step]>,
     /// The register of the result.
     pub end: u32,
@@ -294,6 +301,12 @@ impl Program {
     pub(crate) fn reads(&self) -> impl Iterator<Item = usize> + '_ {
         let later = self.steps.iter().filter(|step| step.code == Code::Slot).map(|step| step.b);
         self.inputs.iter().map(|input| input.slot).chain(later).map(|slot| slot as usize)
+    }
+
+    pub(crate) fn identifiers(&self) -> Vec<Identifier> {
+        let compiler = Compiler { max_operators: usize::MAX, max_code_len: usize::MAX, square_brackets: self.square, ..Compiler::new() };
+        // The text was compiled, so there is no mistake in it.
+        identifiers(&compiler, Source { text: &self.text, slots: &self.slots }).unwrap_or_default()
     }
 
     /// Whether a register is that of a variable.
