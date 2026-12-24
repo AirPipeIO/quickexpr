@@ -48,7 +48,7 @@ impl Type {
 
 /// What a step does. `last` is the result of the step before.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Work {
+pub(crate) enum Work {
     Add,
     Sub,
     Mul,
@@ -94,31 +94,31 @@ enum Work {
 }
 
 impl Work {
-    fn is_jump(self) -> bool {
+    pub(crate) fn is_jump(self) -> bool {
         matches!(self, Work::IfFalse | Work::IfTrue | Work::Unless | Work::Jump)
     }
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Step {
-    to: u32,
-    a: u32,
-    b: u32,
-    no: u16,
-    work: Work,
-    function: Builtin,
+pub(crate) struct Step {
+    pub to: u32,
+    pub a: u32,
+    pub b: u32,
+    pub no: u16,
+    pub work: Work,
+    pub function: Builtin,
 }
 
 /// An expression on floats.
 #[derive(Clone, Debug)]
 pub(crate) struct Floats {
-    steps: Box<[Step]>,
+    pub steps: Box<[Step]>,
     /// The registers as they start, but for the slots.
-    start: Box<[f64]>,
+    pub start: Box<[f64]>,
     /// The same if there are only a few.
     few: Option<[f64; FEW]>,
-    inputs: Box<[Input]>,
-    end: u32,
+    pub inputs: Box<[Input]>,
+    pub end: u32,
 }
 
 impl Floats {

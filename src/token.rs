@@ -357,11 +357,16 @@ impl<'t> Lexer<'t> {
             self.start = self.at;
             let Some(byte) = self.peek() else { return self.slot() };
             match self.class(byte) {
-                Class::Word => return self.word().map(Some),
+                Class::Word => return self.word(),
                 Class::Space => {
                     self.at += if byte < 0x80 { 1 } else { self.long_space().unwrap_or(1) };
-                    self.end = self.at;
-                    self.count(1)?;
+                    match self.code.left {
+                        0 => {
+                            self.end = self.at;
+                            return Err(Error::TooLong(self.code.max));
+                        }
+                        left => self.code.left = left - 1,
+                    }
                 }
                 Class::Quote => return self.string().map(Some),
                 _ => {
@@ -588,20 +593,26 @@ impl<'t> Lexer<'t> {
     fn word_end(&mut self) -> Result<(), Error> {
         let start = self.at;
         let mut long = 0;
-        while let Some(byte) = self.peek() {
-            if CLASSES[byte as usize] == Class::Word {
-                self.at += 1;
-            } else if self.class(byte) == Class::Word {
-                // The bytes of a character after its first are not counted.
-                let size = self.source.text[self.at..].chars().next().map_or(1, char::len_utf8);
-                self.at += size;
-                long += size - 1;
-            } else {
+        // Up to the next slot.
+        let bytes = self.source.text.as_bytes().get(..self.stop).unwrap_or_default();
+        let mut at = start;
+        while let Some(byte) = bytes.get(at) {
+            if CLASSES[*byte as usize] == Class::Word {
+                at += 1;
+                continue;
+            }
+            self.at = at;
+            if matches!(CLASSES[*byte as usize], Class::Space | Class::Operator | Class::Quote) || self.class(*byte) != Class::Word {
                 break;
             }
+            // The bytes of a character after its first are not counted.
+            let size = self.source.text[at..].chars().next().map_or(1, char::len_utf8);
+            at += size;
+            long += size - 1;
         }
-        self.end = self.at;
-        self.code.take(self.at - start - long).map_err(|left| {
+        self.at = at;
+        self.end = at;
+        self.code.take(at - start - long).map_err(|left| {
             // The first character that is too many is what the error is about.
             if let Some((at, c)) = self.source.text[start..self.end].char_indices().nth(left) {
                 (self.start, self.end) = (start + at, start + at + c.len_utf8());
@@ -622,17 +633,34 @@ impl<'t> Lexer<'t> {
         }
     }
 
-    fn word(&mut self) -> Result<Token, Error> {
+    #[inline]
+    fn word(&mut self) -> Result<Option<Token>, Error> {
         let name = self.name_here()?;
-        let word = self.name(name);
-        match word.as_bytes().first() {
-            Some(b'0'..=b'9' | b'.') => self.number(name),
-            Some(b't') if word == "true" => Ok(Token::Boolean(true)),
-            Some(b'f') if word == "false" => Ok(Token::Boolean(false)),
+        let word = self.bytes(name);
+        let token = match word {
+            [b'0'..=b'9' | b'.', ..] => match small(word) {
+                Some(int) => Token::Int(int),
+                None => self.number(name)?,
+            },
+            b"true" => Token::Boolean(true),
+            b"false" => Token::Boolean(false),
             // `inf`, `infinity` and `nan`, in any case.
-            Some(b'i' | b'I' | b'n' | b'N') => Ok(word.parse().map_or(Token::Word(name), Token::Float)),
-            _ => Ok(Token::Word(name)),
-        }
+            [b'i' | b'I' | b'n' | b'N', ..] if matches!(word.len(), 3 | 8) => {
+                self.name(name).parse().map_or(Token::Word(name), Token::Float)
+            }
+            _ => Token::Word(name),
+        };
+        Ok(Some(token))
+    }
+
+    /// The bytes of a name.
+    #[inline]
+    fn bytes(&self, name: Name) -> &[u8] {
+        let (text, start) = match name.start & JOINED {
+            0 => (self.source.text, name.start),
+            _ => (&*self.joined, name.start - JOINED),
+        };
+        text.as_bytes().get(start as usize..name.end as usize).unwrap_or_default()
     }
 
     /// Put together a word that goes on after a comment.
@@ -659,13 +687,6 @@ impl<'t> Lexer<'t> {
     /// The number that a word is, if it is one.
     fn number(&mut self, name: Name) -> Result<Token, Error> {
         let word = self.name(name);
-        // Eighteen digits always fit.
-        if word.len() <= 18 {
-            let digits = word.bytes().try_fold(0, |n, b| if b.is_ascii_digit() { Some(n * 10 + (b - b'0') as i64) } else { None });
-            if let Some(int) = digits {
-                return Ok(Token::Int(int));
-            }
-        }
         let int = match word.strip_prefix("0x") {
             Some(hex) => i64::from_str_radix(hex, 16),
             None => word.parse(),
@@ -736,6 +757,23 @@ impl<'t> Lexer<'t> {
             }
         }
     }
+}
+
+/// The integer that some digits are, if there are so few that every one of them fits.
+#[inline]
+fn small(word: &[u8]) -> Option<i64> {
+    if word.len() > 18 {
+        return None;
+    }
+    let mut int = 0;
+    for byte in word {
+        let digit = byte.wrapping_sub(b'0');
+        if digit > 9 {
+            return None;
+        }
+        int = int * 10 + i64::from(digit);
+    }
+    Some(int)
 }
 
 /// A number as Rust writes it: `1_000`, `0b101`, `0o17`, `0xff_ff`.
