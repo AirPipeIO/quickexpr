@@ -21,7 +21,7 @@ pub(crate) trait Host<'a> {
     /// Whether it does. If not, `set` is never called, and what is assigned is gone when the evaluation ends.
     fn keeps(&self) -> bool;
     /// Call a function, if there is one of this name.
-    fn call(&mut self, name: &str, argument: &Value<'_>) -> Option<Result<Value<'a>, Error>>;
+    fn call(&mut self, name: &str, argument: &Value<'_>) -> Result<Option<Value<'a>>, Error>;
 }
 
 /// The caller of an evaluation that has only slots.
@@ -37,8 +37,8 @@ impl<'a> Host<'a> for Nobody {
     fn keeps(&self) -> bool {
         false
     }
-    fn call(&mut self, _: &str, _: &Value<'_>) -> Option<Result<Value<'a>, Error>> {
-        None
+    fn call(&mut self, _: &str, _: &Value<'_>) -> Result<Option<Value<'a>>, Error> {
+        Ok(None)
     }
 }
 
@@ -70,15 +70,13 @@ pub(crate) struct Frame<'a, 'h> {
     /// The bytes of the values that the host keeps from this evaluation.
     stored: usize,
     host: &'h mut dyn Host<'a>,
-    /// What [`Host::keeps`] says.
-    keeps: bool,
 }
 
 impl<'a, 'h> Frame<'a, 'h> {
     pub(crate) fn new(program: &'a Program, slots: &'a [Value<'a>], host: &'h mut dyn Host<'a>) -> Self {
         let Setup { max_built, max_held, .. } = program.setup;
-        let keeps = host.keeps();
-        Self { program, slots, kept: Kept::new(), others: Vec::new(), built: 0, room: max_built.min(max_held), given: 0, stored: 0, host, keeps }
+        let kept = Kept::new(host.keeps());
+        Self { program, slots, kept, others: Vec::new(), built: 0, room: max_built.min(max_held), given: 0, stored: 0, host }
     }
 
     fn values(&self) -> Values<'_, 'a> {
@@ -200,8 +198,8 @@ impl<'a, 'h> Frame<'a, 'h> {
                 let name = &*extra().late[step.b as usize];
                 // Not by `values`, since the host is called with it.
                 let values = Values { slots: self.slots, texts: &program.texts, kept: Some(&self.kept) };
-                let value = self.host.call(name, values.get(a, &mut spare()));
-                self.admit(value.unwrap_or_else(|| Err(Error::UnknownFunction(name.into())))?)?
+                let value = self.host.call(name, values.get(a, &mut spare()))?;
+                self.admit(value.ok_or_else(|| Error::UnknownFunction(name.into()))?)?
             }
             Code::Read => {
                 let name = &*extra().late[step.b as usize];
@@ -237,7 +235,7 @@ impl<'a, 'h> Frame<'a, 'h> {
         if let Some(value @ (Value::String(_) | Value::Tuple(_))) = &value {
             self.given = self.given.saturating_add(value.size());
             // It gives what it may change as a copy.
-            if self.keeps {
+            if self.kept.through {
                 self.charge(value.clone_size())?;
             }
         }
@@ -308,7 +306,7 @@ impl<'a, 'h> Frame<'a, 'h> {
             values.push(self.take(registers.get(*operand))?);
         }
         let setup = &self.program.setup;
-        if (setup.deep || self.keeps) && nests(&values, setup.max_nesting) {
+        if (setup.deep || self.kept.through) && nests(&values, setup.max_nesting) {
             return Err(setup.too_deep());
         }
         Ok(Value::Tuple(values))
@@ -370,7 +368,7 @@ impl<'a, 'h> Frame<'a, 'h> {
             }
         }
         // A variable that has a slot is this evaluation's own.
-        if self.keeps && self.program.variables[variable as usize].slot.is_none() {
+        if self.kept.through && self.program.variables[variable as usize].slot.is_none() {
             // What it had before is gone.
             let old = self.values().get(registers.get(variable), &mut spare()).size();
             self.stored = self.stored.saturating_sub(old);
@@ -424,7 +422,7 @@ impl<'a, 'h> Frame<'a, 'h> {
         if let (Some(old), false) = (old, program.setup.untyped) {
             keeps_type(old, &value)?;
         }
-        if self.keeps {
+        if self.kept.through {
             return self.store(&name, value).map(drop);
         }
         match known {

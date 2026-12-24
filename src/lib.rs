@@ -108,6 +108,7 @@ mod builtin;
 mod cell;
 mod compile;
 mod compiler;
+mod convert;
 mod error;
 mod floats;
 mod frame;
@@ -118,11 +119,13 @@ mod pattern;
 mod program;
 mod run;
 mod settings;
+mod source;
 mod stack;
 mod token;
 mod tree;
 mod value;
 mod values;
+mod variables;
 
 #[doc = include_str!("../LANGUAGE.md")]
 pub mod language {}
@@ -133,9 +136,12 @@ pub mod language {}
 struct Readme;
 
 pub use compiler::{Compiler, Part};
+pub use convert::{FromValue, ToValue};
 pub use error::{Error, Expected};
 pub use function::Function;
+pub use source::{Source, Store};
 pub use value::{Type, Value};
+pub use variables::Variables;
 
 /// Most brackets and operator characters an expression may hold, unless
 /// [`Compiler::max_operators`] says otherwise.
@@ -153,6 +159,44 @@ pub const MAX_BUILT_BYTES: usize = 64 << 20;
 /// Most lists that an evaluation may put inside each other, unless
 /// [`Compiler::max_nesting`] says otherwise.
 pub const MAX_NESTING: usize = 256;
+
+use source::{Reader, Writer};
+
+/// Compile and evaluate an expression once. For one that is evaluated more often keep the [`Expr`].
+///
+/// ```
+/// assert_eq!(quickexpr::eval("(1 + 2) * 3")?.as_int()?, 9);
+/// # Ok::<(), quickexpr::Error>(())
+/// ```
+pub fn eval(text: &str) -> Result<Value<'static>, Error> {
+    Expr::new(text)?.eval(&[]).map(Value::into_owned)
+}
+
+/// Compile and evaluate an expression once, with the values of a [`Source`]. See [`Expr::eval_with`].
+///
+/// ```
+/// let greeting = quickexpr::eval_with("\"Hello, \" + name", &[("name", "Ada")])?;
+/// assert_eq!(greeting.as_str()?, "Hello, Ada");
+/// # Ok::<(), quickexpr::Error>(())
+/// ```
+pub fn eval_with<S: Source + ?Sized>(text: &str, source: &S) -> Result<Value<'static>, Error> {
+    Expr::new(text)?.eval_with(source).map(Value::into_owned)
+}
+
+/// Compile and evaluate an expression once, and let it change the variables of a [`Store`]. See
+/// [`Expr::eval_mut`].
+///
+/// ```
+/// use quickexpr::Variables;
+///
+/// let mut variables = Variables::new();
+/// quickexpr::eval_mut("width = 3; area = width ^ 2", &mut variables)?;
+/// assert_eq!(quickexpr::eval_mut("area + 1", &mut variables)?.as_number()?, 10.0);
+/// # Ok::<(), quickexpr::Error>(())
+/// ```
+pub fn eval_mut<S: Store + ?Sized>(text: &str, store: &mut S) -> Result<Value<'static>, Error> {
+    Expr::new(text)?.eval_mut(store).map(Value::into_owned)
+}
 
 /// A compiled expression. Evaluating one changes nothing in it, so threads can share it.
 ///
@@ -172,6 +216,7 @@ impl Expr {
     pub fn new(text: &str) -> Result<Self, Error> {
         Compiler::new().compile(text)
     }
+
     /// Evaluate with a value for each slot. The result borrows from the expression and from the
     /// values where it can: [`Value::into_owned`] makes one that outlives them.
     ///
@@ -180,6 +225,58 @@ impl Expr {
     pub fn eval<'a>(&'a self, slots: &'a [Value<'a>]) -> Result<Value<'a>, Error> {
         self.0.run(slots)
     }
+
+    /// Evaluate with the values that a [`Source`] has for the names in the expression.
+    ///
+    /// Names that the compiler was given have slots, and are not looked up: see
+    /// [`eval_slots_with`](Self::eval_slots_with). What the expression assigns is gone when the evaluation ends:
+    /// see [`eval_mut`](Self::eval_mut).
+    ///
+    /// ```
+    /// use quickexpr::{Expr, Value};
+    /// use std::collections::HashMap;
+    ///
+    /// let total = Expr::new("order.price * order.qty")?;
+    /// let order = HashMap::from([("order.price", 12.5), ("order.qty", 3.0)]);
+    /// assert_eq!(total.eval_with(&order)?, Value::Float(37.5));
+    /// # Ok::<(), quickexpr::Error>(())
+    /// ```
+    pub fn eval_with<'a, S: Source + ?Sized>(&'a self, source: &'a S) -> Result<Value<'a>, Error> {
+        self.0.run_with(&[], &mut Reader(source))
+    }
+
+    /// Evaluate with a value for each slot, and a [`Source`] for the names that have none.
+    ///
+    /// ```
+    /// use quickexpr::{Compiler, Value};
+    ///
+    /// let limits = [("max.price", 100)];
+    /// let rule = Compiler::new().names(&["price"]).compile("price <= max.price")?;
+    /// assert_eq!(rule.eval_slots_with(&[Value::Int(80)], &limits)?, Value::Boolean(true));
+    /// # Ok::<(), quickexpr::Error>(())
+    /// ```
+    pub fn eval_slots_with<'a, S: Source + ?Sized>(&'a self, slots: &'a [Value<'a>], source: &'a S) -> Result<Value<'a>, Error> {
+        self.0.run_with(slots, &mut Reader(source))
+    }
+
+    /// Evaluate, and let the expression change the variables of a [`Store`], such as
+    /// [`Variables`]. An assignment is there at once: those before an error stay.
+    ///
+    /// ```
+    /// use quickexpr::{Expr, Value, Variables};
+    ///
+    /// let count = Expr::new("seen += 1; seen > 2")?;
+    /// let mut variables = Variables::from([("seen", 0)]);
+    /// assert_eq!(count.eval_mut(&mut variables)?, Value::Boolean(false));
+    /// assert_eq!(count.eval_mut(&mut variables)?, Value::Boolean(false));
+    /// assert_eq!(count.eval_mut(&mut variables)?, Value::Boolean(true));
+    /// assert_eq!(variables["seen"], Value::Int(3));
+    /// # Ok::<(), quickexpr::Error>(())
+    /// ```
+    pub fn eval_mut<S: Store + ?Sized>(&self, store: &mut S) -> Result<Value<'_>, Error> {
+        self.0.run_with(&[], &mut Writer(store))
+    }
+
     /// Evaluate with a float for each slot, to a number. The result is the one that [`eval`](Expr::eval) gives
     /// for the same floats, as a float.
     ///
