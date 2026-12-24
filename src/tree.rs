@@ -86,7 +86,7 @@ const CALLED: u16 = 395;
 impl Kind {
     /// How tightly it holds what is below it.
     #[inline]
-    fn precedence(self) -> u16 {
+    pub(crate) fn precedence(self) -> u16 {
         match self {
             Kind::Index => 390,
             Kind::Call(_) => 380,

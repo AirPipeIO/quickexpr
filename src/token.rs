@@ -300,6 +300,12 @@ impl<'t> Lexer<'t> {
         }
     }
 
+    /// A name that is in the text as it is.
+    #[inline]
+    pub(crate) fn plain_name(&self, name: Name) -> Option<&'t str> {
+        self.source.text.get(name.start as usize..name.end as usize).filter(|_| name.start & JOINED == 0)
+    }
+
     pub(crate) fn span(&self) -> Span {
         Span { start: self.start, end: self.end }
     }

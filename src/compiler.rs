@@ -269,8 +269,8 @@ impl<'n> Compiler<'n> {
     /// assert_eq!(Expr::new("0.1 + 0.2")?.eval(&[])?, Value::Float(0.30000000000000004));
     /// let compiler = Compiler::new().decimal().names(&["price", "rate"]);
     /// let tax = compiler.compile("round(price * rate * 100) / 100")?;
-    /// // Without the setting this is 1.0, as `1.005 * 100` is a little less than 100.5.
-    /// assert_eq!(tax.eval(&[Value::Float(10.05), Value::Float(0.1)])?, Value::Float(1.01));
+    /// // Without the setting this is 0.14, as `2.9 * 0.05 * 100` is a little less than 14.5 then.
+    /// assert_eq!(tax.eval(&[Value::Float(2.9), Value::Float(0.05)])?, Value::Float(0.15));
     /// # Ok::<(), quickexpr::Error>(())
     /// ```
     pub const fn decimal(self) -> Self {
@@ -490,7 +490,10 @@ impl<'n> Compiler<'n> {
     /// # Ok::<(), quickexpr::Error>(())
     /// ```
     pub fn compile_parts(&self, parts: &[Part<'_>]) -> Result<Expr, Error> {
-        compile::compile(self, parts).map(Expr)
+        match compile::compile(self, parts) {
+            Ok(program) => Ok(Expr(program)),
+            Err(error) => Err(error),
+        }
     }
 
     /// The error, with its place if errors are to have one.
