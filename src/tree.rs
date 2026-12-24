@@ -580,6 +580,10 @@ impl Builder {
                 if last != NONE && self.tree.is_group(last) && self.tree[last].count == 0 {
                     self.tree.pop(list);
                 }
+                // The brackets are part of how it is written.
+                if self.tree.locate {
+                    self.tree.spans[list as usize] = self.tree.at;
+                }
                 list
             }
             _ => {
@@ -645,6 +649,10 @@ impl Builder {
                 closed
             }
         };
+        // The last comma belongs to the list also when nothing follows it.
+        if let (true, Some(list)) = (self.tree.locate, self.open.last()) {
+            self.tree.spans[*list as usize] = self.tree.spans[*list as usize].join(self.tree.at);
+        }
         // What comes next goes into the last member.
         let start = self.level()?.start;
         self.set_value(usize::MAX);

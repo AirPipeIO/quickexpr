@@ -4,6 +4,7 @@ use crate::builtin::Builtin;
 use crate::cell::{self, Cell, Few, Registers, Tag};
 use crate::error::{Error, Span};
 use crate::frame::fold;
+use crate::members::Members;
 use crate::program::{Code, Constants, Extra, Input, Named, Program, Setup, Step, Variable, FEW};
 use crate::settings::unknown;
 use crate::stack::Stack;
@@ -156,6 +157,8 @@ pub(crate) struct Lower<'c> {
     at: Span,
     /// Lists that the expression writes.
     lists: usize,
+    /// Whether any constant is searched for a member.
+    searches: bool,
     #[cfg(feature = "regex")]
     patterns: crate::pattern::Patterns,
 }
@@ -250,6 +253,7 @@ impl<'c> Lower<'c> {
             decided: usize::MAX,
             at: Span::NONE,
             lists: 0,
+            searches: false,
             #[cfg(feature = "regex")]
             patterns: Default::default(),
         }
@@ -280,6 +284,11 @@ impl<'c> Lower<'c> {
         #[cfg(feature = "regex")]
         {
             self.extra.patterns = std::mem::take(&mut self.patterns.all);
+        }
+        if self.searches {
+            let lists = self.texts.iter().enumerate();
+            let members = |(at, value): (usize, &Value<'_>)| Some((at, Members::of(value.as_tuple().ok()?)?));
+            self.extra.members = lists.filter_map(members).collect();
         }
         let Source { text, slots } = self.source;
         Program {
@@ -315,7 +324,7 @@ impl<'c> Lower<'c> {
             self.known.get(name).is_some() || slot() || self.compiler.late_names.contains(&name)
         };
         match self.lexer {
-            Some(lexer) => self.compiler.check(tree, lexer, known),
+            Some(lexer) => self.compiler.mistakes(tree, lexer, known),
             None => Ok(()),
         }
     }
@@ -792,6 +801,9 @@ impl<'c> Lower<'c> {
             }
         }
         let b = if n == 2 { Some(self.operand()) } else { None };
+        if matches!((code, function), (Code::Contains, _) | (Code::CallTwo, Builtin::ContainsAny)) {
+            self.searches |= matches!(self.items.last(), Some(Item::Constant(_)));
+        }
         let a = self.operand();
         if let (Code::Eq | Code::Ne, Some(b)) = (code, b) {
             if self.is_case(code, a, b) {

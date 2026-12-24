@@ -296,6 +296,11 @@ impl Program {
     #[inline(never)]
     fn contains<'a>(&self, slots: &[Value<'a>], kept: Option<&Kept<'a>>, a: Cell, b: Cell) -> Option<Cell> {
         let values = Values { slots, texts: &self.texts, kept };
+        if let Some((list, members)) = self.members(a) {
+            let mut spare = spare();
+            let value = values.get(b, &mut spare);
+            return (!matches!(value, Value::Tuple(_) | Value::Empty)).then(|| Cell::boolean(members.has(list, value)));
+        }
         match (values.get(a, &mut spare()), values.get(b, &mut spare())) {
             (Value::Tuple(list), Value::String(text)) => {
                 Some(Cell::boolean(list.iter().any(|member| matches!(member, Value::String(member) if member == text))))
@@ -388,7 +393,7 @@ pub(crate) fn easy(program: &Program, step: Step, a: Cell, b: Cell, values: Valu
             match step.function.kind() {
                 Kind::Floats(f) => Cell::float(f(l.as_number()?, r.as_number()?)),
                 Kind::Ints(f) => Cell::int(f(l.as_int()?, r.as_int()?)),
-                Kind::ContainsAny => Cell::boolean(contains_any(l, r)?),
+                Kind::ContainsAny => Cell::boolean(contains_any(l, r, program.members(a))?),
                 function @ (Kind::Min | Kind::Max | Kind::IntegerMin | Kind::IntegerMax) => {
                     let mut extreme = Extreme::new(function);
                     extreme.add(a, values)?;

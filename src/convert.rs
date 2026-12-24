@@ -1,5 +1,6 @@
 //! Between values and the types of the caller's program.
 
+use crate::check::Types;
 use crate::error::{Error, Expected};
 use crate::value::Value;
 use std::borrow::Cow;
@@ -41,6 +42,15 @@ pub trait ToValue {
     {
         self.to_value().into_owned()
     }
+
+    /// The types that the value can have, for [`Compiler::check`](crate::Compiler::check). A type of your own that says
+    /// nothing can have any.
+    fn gives() -> Types
+    where
+        Self: Sized,
+    {
+        Types::ANY
+    }
 }
 
 /// What a value can be turned into: the arguments of a function that is made with
@@ -67,6 +77,12 @@ pub trait ToValue {
 pub trait FromValue: Sized {
     /// Take the value, or say what was wanted.
     fn from_value(value: &Value<'_>) -> Result<Self, Error>;
+
+    /// The types of value that it can be made from, for [`Compiler::check`](crate::Compiler::check). A type of your own
+    /// that says nothing can take any.
+    fn takes() -> Types {
+        Types::ANY
+    }
 }
 
 impl ToValue for Value<'_> {
@@ -86,17 +102,23 @@ impl FromValue for Value<'static> {
 
 /// Types that are a value as they are.
 macro_rules! plain {
-    ($($type:ty: $variant:ident, $as:ident;)*) => {$(
+    ($($type:ty: $variant:ident, $as:ident, $gives:ident, $takes:ident;)*) => {$(
         impl ToValue for $type {
             #[inline]
             fn to_value(&self) -> Value<'_> {
                 Value::$variant(*self)
+            }
+            fn gives() -> Types {
+                Types::$gives
             }
         }
         impl FromValue for $type {
             #[inline]
             fn from_value(value: &Value<'_>) -> Result<Self, Error> {
                 value.$as()
+            }
+            fn takes() -> Types {
+                Types::$takes
             }
         }
         impl TryFrom<Value<'_>> for $type {
@@ -109,9 +131,9 @@ macro_rules! plain {
 }
 
 plain! {
-    i64: Int, as_int;
-    f64: Float, as_number;
-    bool: Boolean, as_bool;
+    i64: Int, as_int, INT, INT;
+    f64: Float, as_number, FLOAT, NUMBER;
+    bool: Boolean, as_bool, BOOLEAN, BOOLEAN;
 }
 
 /// The other integers.
@@ -125,11 +147,20 @@ macro_rules! integers {
                     Err(_) => Value::Float(*self as f64),
                 }
             }
+            fn gives() -> Types {
+                match i64::try_from(<$type>::MAX) {
+                    Ok(_) => Types::INT,
+                    Err(_) => Types::NUMBER,
+                }
+            }
         }
         impl FromValue for $type {
             fn from_value(value: &Value<'_>) -> Result<Self, Error> {
                 let int = value.as_int()?;
                 int.try_into().map_err(|_| concat!("the number does not fit into ", stringify!($type)).into())
+            }
+            fn takes() -> Types {
+                Types::INT
             }
         }
     )*};
@@ -141,11 +172,17 @@ impl ToValue for f32 {
     fn to_value(&self) -> Value<'_> {
         Value::Float((*self).into())
     }
+    fn gives() -> Types {
+        Types::FLOAT
+    }
 }
 
 impl FromValue for f32 {
     fn from_value(value: &Value<'_>) -> Result<Self, Error> {
         Ok(value.as_number()? as f32)
+    }
+    fn takes() -> Types {
+        Types::NUMBER
     }
 }
 
@@ -164,11 +201,17 @@ impl ToValue for String {
     fn into_value(self) -> Value<'static> {
         self.into()
     }
+    fn gives() -> Types {
+        Types::STRING
+    }
 }
 
 impl FromValue for String {
     fn from_value(value: &Value<'_>) -> Result<Self, Error> {
         value.as_str().map(str::to_string)
+    }
+    fn takes() -> Types {
+        Types::STRING
     }
 }
 
@@ -199,11 +242,17 @@ impl ToValue for Cow<'_, str> {
     fn into_value(self) -> Value<'static> {
         self.into_owned().into()
     }
+    fn gives() -> Types {
+        Types::STRING
+    }
 }
 
 impl ToValue for char {
     fn to_value(&self) -> Value<'_> {
         self.to_string().into()
+    }
+    fn gives() -> Types {
+        Types::STRING
     }
 }
 
@@ -211,11 +260,17 @@ impl ToValue for () {
     fn to_value(&self) -> Value<'_> {
         Value::Empty
     }
+    fn gives() -> Types {
+        Types::EMPTY
+    }
 }
 
 impl FromValue for () {
     fn from_value(value: &Value<'_>) -> Result<Self, Error> {
         value.as_empty()
+    }
+    fn takes() -> Types {
+        Types::EMPTY
     }
 }
 
@@ -226,6 +281,9 @@ impl<T: ToValue> ToValue for Option<T> {
     fn into_value(self) -> Value<'static> {
         self.map_or(Value::Empty, T::into_value)
     }
+    fn gives() -> Types {
+        T::gives() | Types::EMPTY
+    }
 }
 
 impl<T: FromValue> FromValue for Option<T> {
@@ -234,6 +292,9 @@ impl<T: FromValue> FromValue for Option<T> {
             Value::Empty => Ok(None),
             value => T::from_value(value).map(Some),
         }
+    }
+    fn takes() -> Types {
+        T::takes() | Types::EMPTY
     }
 }
 
@@ -250,6 +311,9 @@ impl<T: ToValue, const N: usize> ToValue for [T; N] {
     fn into_value(self) -> Value<'static> {
         Value::Tuple(self.into_iter().map(T::into_value).collect())
     }
+    fn gives() -> Types {
+        Types::TUPLE
+    }
 }
 
 impl<T: ToValue> ToValue for Vec<T> {
@@ -259,11 +323,17 @@ impl<T: ToValue> ToValue for Vec<T> {
     fn into_value(self) -> Value<'static> {
         Value::Tuple(self.into_iter().map(T::into_value).collect())
     }
+    fn gives() -> Types {
+        Types::TUPLE
+    }
 }
 
 impl<T: FromValue> FromValue for Vec<T> {
     fn from_value(value: &Value<'_>) -> Result<Self, Error> {
         value.as_tuple()?.iter().map(T::from_value).collect()
+    }
+    fn takes() -> Types {
+        Types::TUPLE
     }
 }
 
@@ -279,7 +349,29 @@ macro_rules! pointers {
     )*};
 }
 
-pointers!(&T Box<T> Rc<T> Arc<T>);
+pointers!(Box<T> Rc<T> Arc<T>);
+
+/// Each kind of reference by itself: only what has a size can say which types it gives.
+macro_rules! references {
+    ($(($($of:tt)*) $type:ty: $gives:expr;)*) => {$(
+        impl<$($of)*> ToValue for &$type {
+            #[inline]
+            fn to_value(&self) -> Value<'_> {
+                (**self).to_value()
+            }
+            fn gives() -> Types {
+                $gives
+            }
+        }
+    )*};
+}
+
+references! {
+    (T: ToValue) T: T::gives();
+    () str: Types::STRING;
+    (T: ToValue) [T]: Types::TUPLE;
+    () (dyn ToValue + '_): Types::ANY;
+}
 
 impl From<Vec<Value<'static>>> for Value<'static> {
     fn from(values: Vec<Value<'static>>) -> Self {

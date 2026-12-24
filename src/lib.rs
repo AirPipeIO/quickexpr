@@ -18,11 +18,16 @@
 //!
 //! # Values
 //!
-//! There are two ways to say where values go, and they can be used together:
+//! There are three ways to say where values go, and they can be used together:
 //!
-//! - [`Compiler::names`] gives names to the slots, for an expression that reads variables.
+//! - [`Compiler::names`] gives names to the slots, for an expression that reads variables. Each evaluation passes the
+//!   values in that order. This is the fastest.
+//! - [`Expr::eval_with`] asks a [`Source`] for the names that the expression has, for a program that does not know them
+//!   beforehand. [`Expr::eval_mut`] keeps what the expression assigns, too.
 //! - [`Compiler::compile_parts`] takes the text in pieces with a [`Part::Slot`] between them, for a
 //!   program with its own way to mark a value, such as `{{age}}`.
+//!
+//! For formulas over floats there are [`Expr::eval_floats`] and, for many rows at once, [`Expr::eval_columns`].
 //!
 //! Whatever a value holds, it stays a value:
 //!
@@ -39,9 +44,10 @@
 //!
 //! # Settings
 //!
-//! The language is that of evalexpr 11.3.1. A [`Compiler`] has settings that change it: functions of your
+//! The language is that of evalexpr 11. A [`Compiler`] has settings that change it: functions of your
 //! own, `1 / 4` as a float, `&&` that stops at a false left, `list[0]`, and others. They are put into the
 //! expression when it is compiled, so those that are off cost an evaluation nothing.
+//! [`Compiler::evalexpr_11`] gives the answers of evalexpr 11 also where this crate has others on purpose.
 //!
 //! ```
 //! use quickexpr::{Compiler, Function, Value};
@@ -78,7 +84,7 @@
 //! # Expressions from strangers
 //!
 //! An expression of any text compiles and evaluates in bounded stack and memory. One that asks for
-//! more gets an [`Error`]: see [`MAX_OPERATORS`], [`MAX_CODE_LEN`] and [`MAX_BUILT_BYTES`], which a
+//! more gets an [`Error`]: see [`MAX_OPERATORS`], [`MAX_CODE_LEN`], [`MAX_NESTING`] and [`MAX_BUILT_BYTES`], which a
 //! [`Compiler`] can change. There are no loops, and nothing in the language reaches files, the network,
 //! the clock or the environment.
 //!
@@ -108,6 +114,7 @@
 
 mod builtin;
 mod cell;
+mod check;
 mod columns;
 mod compile;
 mod compiler;
@@ -119,6 +126,7 @@ mod floats;
 mod frame;
 mod function;
 mod identifier;
+mod members;
 mod ops;
 #[cfg(feature = "regex")]
 mod pattern;
@@ -129,6 +137,7 @@ mod settings;
 mod serde;
 mod source;
 mod stack;
+mod syntax;
 mod token;
 mod tree;
 mod value;
@@ -143,12 +152,19 @@ pub mod language {}
 #[doc = include_str!("../README.md")]
 struct Readme;
 
+/// And those in the guide for programs that use evalexpr.
+#[cfg(doctest)]
+#[doc = include_str!("../MIGRATING.md")]
+struct Migrating;
+
+pub use check::Types;
 pub use compiler::{Compiler, Part};
 pub use convert::{FromValue, ToValue};
 pub use error::{Error, Expected};
 pub use function::{Function, TypedFunction};
 pub use identifier::{Identifier, Role};
 pub use source::{Source, Store};
+pub use syntax::{Syntax, Term, TermKind};
 pub use value::{Type, Value};
 pub use variables::Variables;
 
@@ -244,6 +260,11 @@ impl Expr {
     /// ```
     pub fn identifiers(&self) -> Vec<Identifier> {
         self.0.identifiers()
+    }
+
+    /// The expression as a tree of its operators, calls, names and values. See [`Syntax`].
+    pub fn syntax(&self) -> Syntax {
+        self.0.syntax()
     }
 
     /// Evaluate with a value for each slot. The result borrows from the expression and from the

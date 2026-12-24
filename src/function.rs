@@ -1,3 +1,4 @@
+use crate::check::Types;
 use crate::convert::{FromValue, ToValue};
 use crate::error::Error;
 use crate::value::Value;
@@ -23,6 +24,9 @@ type Call = dyn Fn(&Value<'_>) -> Result<Value<'static>, Error> + Send + Sync;
 pub struct Function {
     name: Arc<str>,
     call: Arc<Call>,
+    /// The types of its arguments, if they are known, and what it gives.
+    takes: Option<Arc<[Types]>>,
+    gives: Types,
 }
 
 impl Function {
@@ -46,7 +50,7 @@ impl Function {
     /// # Ok::<(), quickexpr::Error>(())
     /// ```
     pub fn new(name: impl Into<String>, call: impl Fn(&Value<'_>) -> Result<Value<'static>, Error> + Send + Sync + 'static) -> Self {
-        Self { name: name.into().into(), call: Arc::new(call) }
+        Self { name: name.into().into(), call: Arc::new(call), takes: None, gives: Types::ANY }
     }
 
     /// A function of typed arguments, up to eight of them, and the name that expressions call it by.
@@ -77,7 +81,8 @@ impl Function {
     /// # Ok::<(), quickexpr::Error>(())
     /// ```
     pub fn typed<Arguments>(name: impl Into<String>, call: impl TypedFunction<Arguments>) -> Self {
-        Self::new(name, move |argument| call.call(argument))
+        let (takes, gives) = types_of(&call);
+        Self { takes: Some(takes.into()), gives, ..Self::new(name, move |argument| call.call(argument)) }
     }
 
     /// The name that expressions call it by.
@@ -85,9 +90,22 @@ impl Function {
         &self.name
     }
 
+    /// The types of its arguments, if it is a typed function.
+    pub(crate) fn takes(&self) -> Option<&[Types]> {
+        self.takes.as_deref()
+    }
+
+    pub(crate) fn gives(&self) -> Types {
+        self.gives
+    }
+
     pub(crate) fn call(&self, argument: &Value<'_>) -> Result<Value<'static>, Error> {
         (self.call)(argument)
     }
+}
+
+fn types_of<Arguments, F: TypedFunction<Arguments>>(_: &F) -> (Vec<Types>, Types) {
+    (F::takes(), F::gives())
 }
 
 impl fmt::Debug for Function {
@@ -101,6 +119,10 @@ impl fmt::Debug for Function {
 pub trait TypedFunction<Arguments>: Send + Sync + 'static {
     /// Take the argument of a call apart, and call the function.
     fn call(&self, argument: &Value<'_>) -> Result<Value<'static>, Error>;
+    /// The types that each argument can have.
+    fn takes() -> Vec<Types>;
+    /// The types that the result can have.
+    fn gives() -> Types;
 }
 
 /// The type of an argument.
@@ -109,12 +131,17 @@ pub trait Argument {
     type Of<'v>;
     /// Take it from the value.
     fn of<'v>(value: &'v Value<'_>) -> Result<Self::Of<'v>, Error>;
+    /// The types that it takes.
+    fn takes() -> Types;
 }
 
 impl<T: FromValue> Argument for T {
     type Of<'v> = T;
     fn of<'v>(value: &'v Value<'_>) -> Result<T, Error> {
         T::from_value(value)
+    }
+    fn takes() -> Types {
+        <T as FromValue>::takes()
     }
 }
 
@@ -123,6 +150,9 @@ impl Argument for &'static str {
     fn of<'v>(value: &'v Value<'_>) -> Result<&'v str, Error> {
         value.as_str()
     }
+    fn takes() -> Types {
+        Types::STRING
+    }
 }
 
 impl Argument for &'static Value<'static> {
@@ -130,23 +160,34 @@ impl Argument for &'static Value<'static> {
     fn of<'v>(value: &'v Value<'_>) -> Result<&'v Value<'v>, Error> {
         Ok(value)
     }
+    fn takes() -> Types {
+        Types::ANY
+    }
 }
 
 /// What a function gives.
 pub trait Outcome {
     /// The value, or the error.
     fn outcome(self) -> Result<Value<'static>, Error>;
+    /// The types that the value can have.
+    fn gives() -> Types;
 }
 
 impl<T: ToValue> Outcome for T {
     fn outcome(self) -> Result<Value<'static>, Error> {
         Ok(self.into_value())
     }
+    fn gives() -> Types {
+        <T as ToValue>::gives()
+    }
 }
 
 impl<T: ToValue, E: Into<Error>> Outcome for Result<T, E> {
     fn outcome(self) -> Result<Value<'static>, Error> {
         self.map(T::into_value).map_err(E::into)
+    }
+    fn gives() -> Types {
+        <T as ToValue>::gives()
     }
 }
 
@@ -159,6 +200,12 @@ where
         argument.as_empty()?;
         self().outcome()
     }
+    fn takes() -> Vec<Types> {
+        Vec::new()
+    }
+    fn gives() -> Types {
+        R::gives()
+    }
 }
 
 impl<F, R, A> TypedFunction<(A,)> for F
@@ -169,6 +216,12 @@ where
 {
     fn call(&self, argument: &Value<'_>) -> Result<Value<'static>, Error> {
         self(A::of(argument)?).outcome()
+    }
+    fn takes() -> Vec<Types> {
+        vec![A::takes()]
+    }
+    fn gives() -> Types {
+        R::gives()
     }
 }
 
@@ -183,6 +236,12 @@ macro_rules! typed {
             fn call(&self, argument: &Value<'_>) -> Result<Value<'static>, Error> {
                 let [$($name),*] = argument.as_array()?;
                 self($($type::of($name)?),*).outcome()
+            }
+            fn takes() -> Vec<Types> {
+                vec![$($type::takes()),*]
+            }
+            fn gives() -> Types {
+                R::gives()
             }
         }
     };

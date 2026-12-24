@@ -86,7 +86,7 @@ impl Compiler<'_> {
 
     /// The first mistake that no evaluation can get past, whether it would reach it or not. `known` says
     /// whether a name can have a value.
-    pub(crate) fn check(&self, tree: &Tree, lexer: &Lexer<'_>, known: impl Fn(&str) -> bool) -> Result<(), Error> {
+    pub(crate) fn mistakes(&self, tree: &Tree, lexer: &Lexer<'_>, known: impl Fn(&str) -> bool) -> Result<(), Error> {
         for (at, node) in tree.nodes.iter().enumerate() {
             let takes = |expected: u32| match node.count == expected {
                 true => Ok(()),

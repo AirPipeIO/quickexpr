@@ -42,6 +42,8 @@ fn compiler(heading: &str) -> Compiler<'static> {
         "join_values" => plain.join_values(),
         "characters" => plain.characters(),
         "rust_numbers" => plain.rust_numbers(),
+        "short_names" => plain.short_names(),
+        "integer_min_max" => plain.integer_min_max(),
         "untyped_variables" => plain.untyped_variables(),
         "strict" => plain.strict(),
         "locate_errors" => plain.locate_errors(),
@@ -80,7 +82,7 @@ fn every_example_gives_what_it_says() {
         assert!(got == want || text.starts_with("math::") && nearly(&got, want), "{text}: {got}, not {want}");
         checked += 1;
     }
-    assert!(checked > 110, "only {checked} examples found");
+    assert!(checked > 135, "only {checked} examples found");
 }
 
 /// A function that is added, renamed or left out of the document fails here.
@@ -89,6 +91,8 @@ fn every_function_is_documented() {
     let documented: BTreeSet<&str> = LANGUAGE
         .lines()
         .skip_while(|line| *line != "## Functions")
+        .skip(1)
+        .take_while(|line| !line.starts_with("## "))
         .filter_map(|line| line.strip_prefix("| `")?.split_once('(').map(|(name, _)| name))
         .filter(|name| name.chars().all(|c| c.is_alphanumeric() || "_:".contains(c)))
         .collect();

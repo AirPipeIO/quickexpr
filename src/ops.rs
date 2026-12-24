@@ -3,6 +3,7 @@
 use crate::builtin::{Builtin, Kind};
 use crate::cell::{Cell, Tag};
 use crate::error::{Error, Expected};
+use crate::members::Members;
 use crate::token::Binary;
 use crate::value::{Type, Value};
 use crate::values::{spare, Values};
@@ -151,12 +152,17 @@ pub(crate) fn contains(list: &Value<'_>, value: &Value<'_>) -> Result<bool, Erro
     Ok(list.iter().any(|v| v.is(value)))
 }
 
-pub(crate) fn contains_any(list: &Value<'_>, values: &Value<'_>) -> Result<bool, Error> {
+/// Whether any of some values is in a list, which may come with a way to find its members.
+pub(crate) fn contains_any(list: &Value<'_>, values: &Value<'_>, members: Option<(&[Value<'_>], &Members)>) -> Result<bool, Error> {
     let list = list.as_tuple()?;
+    let has = |value: &Value<'_>| match members {
+        Some((list, members)) => members.has(list, value),
+        None => list.iter().any(|v| v.is(value)),
+    };
     let mut found = false;
     for value in values.as_tuple()? {
         let value = scalar(value)?;
-        found = found || list.iter().any(|v| v.is(value));
+        found = found || has(value);
     }
     Ok(found)
 }
