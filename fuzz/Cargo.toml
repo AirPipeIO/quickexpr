@@ -1,0 +1,87 @@
+[package]
+name = "quickexpr-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+# The last version under the MIT licence.
+evalexpr = { version = "=11.3.1", features = ["regex_support"] }
+libfuzzer-sys = "0.4"
+quickexpr = { path = "..", features = ["regex", "serde"] }
+# Without the feature it reads some floats as the one next to them.
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
+# Its own workspace, so none of this reaches the crate.
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "compile"
+path = "fuzz_targets/compile.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parts"
+path = "fuzz_targets/parts.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "by_name"
+path = "fuzz_targets/by_name.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "names"
+path = "fuzz_targets/names.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "floats"
+path = "fuzz_targets/floats.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "types"
+path = "fuzz_targets/types.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "json"
+path = "fuzz_targets/json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "patterns"
+path = "fuzz_targets/patterns.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "evalexpr"
+path = "fuzz_targets/evalexpr.rs"
+test = false
+doc = false
+bench = false
