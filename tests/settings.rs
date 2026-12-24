@@ -205,6 +205,8 @@ fn square_brackets() {
             ("\"abc\"[0]", "Expected a Value::Tuple, but got String(\"abc\")."),
             ("a[2][0]", "Expected a Value::Tuple, but got String(\"x\")."),
             ("[1][0][0]", "Expected a Value::Tuple, but got Int(1)."),
+            ("|| a[][0]", "An operator expected 2 arguments, but got 1."),
+            ("1 + len(|| a[][0])", "An operator expected 2 arguments, but got 1."),
             ("a[0", "Found an unmatched square bracket."),
             ("[1, 2", "Found an unmatched square bracket."),
             ("a]", "Found an unmatched square bracket."),

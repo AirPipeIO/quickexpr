@@ -12,7 +12,18 @@ fn every_role() {
     use Role::*;
     let expr = Expr::new("a = b; c += 1; min(a, c) + len \"x\" - f a + true + 0x1f + 1e3 + inf + g()").unwrap();
     let all: Vec<_> = names(&expr).into_iter().map(|(name, role, _)| (name, role)).collect();
-    let is = [("a", Assign), ("b", Read), ("c", Assign), ("min", Call), ("a", Read), ("c", Read), ("len", Call), ("f", Call), ("a", Read), ("g", Call)];
+    let is = [
+        ("a", Assign),
+        ("b", Read),
+        ("c", Assign),
+        ("min", Call),
+        ("a", Read),
+        ("c", Read),
+        ("len", Call),
+        ("f", Call),
+        ("a", Read),
+        ("g", Call),
+    ];
     assert_eq!(all, is.map(|(name, role)| (name.to_string(), role)));
 }
 
@@ -61,7 +72,10 @@ fn functions_of_the_language_that_are_off() {
         let some = all.builtins(builtins);
         let error = Error::UnknownFunction(missing.into());
         assert_eq!(some.compile(text).unwrap().eval(&[]).unwrap_err(), error);
-        assert_eq!(some.strict().compile(text).unwrap_err(), Error::UnknownFunction(if missing == "max" && builtins.is_empty() { "if" } else { missing }.into()));
+        assert_eq!(
+            some.strict().compile(text).unwrap_err(),
+            Error::UnknownFunction(if missing == "max" && builtins.is_empty() { "if" } else { missing }.into())
+        );
     }
     // One of the caller's in its place, at compile time or at each evaluation.
     let functions = [Function::typed("max", |a: i64, b: i64| a * 10 + b)];
@@ -79,18 +93,29 @@ fn functions_of_typed_arguments() {
         Function::typed("eight", |a: u8, b: i8, c: u16, d: i16, e: u32, f: i32, g: u64, h: f32| {
             f64::from(a) + f64::from(b) + f64::from(c) + f64::from(d) + f64::from(e) + f64::from(f) + g as f64 + f64::from(h)
         }),
-        Function::typed("check", |a: i64| -> Result<bool, Error> { if a > 0 { Ok(true) } else { Err(Error::OutOfBounds) } }),
+        Function::typed("check", |a: i64| -> Result<bool, Error> {
+            if a > 0 {
+                Ok(true)
+            } else {
+                Err(Error::OutOfBounds)
+            }
+        }),
         Function::typed("nothing", |_: bool| ()),
         Function::typed("list", |list: Vec<Vec<i64>>| list.concat()),
         Function::typed("len", str::len),
     ];
-    let eval = |text: &str| Compiler::new().functions(&functions).compile(text).unwrap().eval(&[]).map(Value::into_owned).map_err(|e| e.to_string());
+    let eval = |text: &str| {
+        Compiler::new().functions(&functions).compile(text).unwrap().eval(&[]).map(Value::into_owned).map_err(|e| e.to_string())
+    };
     assert_eq!(eval("none()"), Ok(1.into()));
     assert_eq!(eval("none(1)"), Err("Expected a Value::Empty, but got Int(1).".into()));
     assert_eq!(eval("(one(), one(5))"), Ok(vec![(-1).into(), 5.into()].into()));
     assert_eq!(eval("any(1, \"a\")"), Ok("(1, \"a\")".into()));
     assert_eq!(eval("text(\"a\", \"b\", \"c\")"), Ok("abc".into()));
-    assert_eq!(eval("text(\"a\", \"b\")"), Err("Expected a Value::Tuple of length 3, but got Tuple([String(\"a\"), String(\"b\")]).".into()));
+    assert_eq!(
+        eval("text(\"a\", \"b\")"),
+        Err("Expected a Value::Tuple of length 3, but got Tuple([String(\"a\"), String(\"b\")]).".into())
+    );
     assert_eq!(eval("eight(1, 2, 3, 4, 5, 6, 7, 8)"), Ok(36.0.into()));
     assert_eq!(eval("eight(256, 2, 3, 4, 5, 6, 7, 8)"), Err("Error: the number does not fit into u8".into()));
     assert_eq!(eval("check(1)"), Ok(true.into()));

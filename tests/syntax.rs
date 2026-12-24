@@ -1,6 +1,10 @@
 //! `Expr::syntax`: what the terms of an expression are, and that together they are all of it.
 
+#[path = "common/times.rs"]
+mod times;
+
 use quickexpr::{Compiler, Expr, Function, Part, Syntax, Term, TermKind, Value, Variables};
+use times::times;
 
 /// Kind and operands, as text.
 fn shape(term: Term<'_>) -> String {
@@ -36,7 +40,12 @@ fn terms() {
     assert_eq!(of("a = b += 1"), "+=(=(&a &b) Int(1))");
     // What gives the name of what is assigned to can be read from a variable, too.
     assert_eq!(of("(a) = 1; \"b\" = 2"), "Chain(=(a Int(1)) =(String(\"b\") Int(2)))");
-    assert_eq!(of("f(); f(1); f 1; f(1, 2); f((1, 2)); f((1, 2), 3)"), "Chain(f() f(Int(1)) f(Int(1)) f(Int(1) Int(2)) f(Int(1) Int(2)) f(List(Int(1) Int(2)) Int(3)))");
+    assert_eq!(
+        of("f(); f(1); f 1; f(1, 2); f((1, 2)); f((1, 2), 3)"),
+        "Chain(f() f(Int(1)) f(Int(1)) f(Int(1) Int(2)) f(Int(1) Int(2)) f(List(Int(1) Int(2)) Int(3)))"
+    );
+    // The language allows a bracket that is not closed before a `;`. Nothing in it is left out.
+    assert_eq!(of("1; (f(a, 2; 3"), "Chain(Int(1) Empty Chain(Unclosed(f() List(a Int(2)) Int(3))))");
     // Too few operands are an error only when they are needed.
     assert_eq!(of("2 *"), "*(Int(2))");
 }
@@ -49,7 +58,10 @@ fn square_brackets() {
     assert_eq!(of("f([]); f([1]); f([1, 2]); a [1]"), "Chain(f(List()) f(List(Int(1))) f(Int(1) Int(2)) Index(a Int(1)))");
     let expr = compiler.compile("a + [ 1, 2 ][0] + ([3])[0]").unwrap();
     let texts: Vec<_> = expr.syntax().root().iter().map(|term| term.text().to_string()).collect();
-    assert_eq!(texts, ["a + [ 1, 2 ][0] + ([3])[0]", "a + [ 1, 2 ][0]", "a", "[ 1, 2 ][0]", "[ 1, 2 ]", "1", "2", "0", "([3])[0]", "[3]", "3", "0"]);
+    assert_eq!(
+        texts,
+        ["a + [ 1, 2 ][0] + ([3])[0]", "a + [ 1, 2 ][0]", "a", "[ 1, 2 ][0]", "[ 1, 2 ]", "1", "2", "0", "([3])[0]", "[3]", "3", "0"]
+    );
 }
 
 #[test]
@@ -122,9 +134,64 @@ fn written(term: Term<'_>, square: bool) -> Option<String> {
 #[test]
 fn an_expression_written_from_its_terms_is_the_same() {
     const PIECES: [&str; 58] = [
-        "a", "b", "c", "d.e", "x", "y", "inf", "nan", "1", "2", "0.5", "1e30", "3", "true", "false", "\"s\"", "\"\"", "\"\\\\ \\\"\"", "1", "a", "b", "a",
-        "(", "(", "(", ")", ")", ")", ",", ",", "+", "-", "*", "/", "%", "^", "==", "!=", "<", ">=", "&&", "||", "!", " ", "min(", "f(", "f ", "len(",
-        "if(true,", "/**/", ";", "=", "a =", "b +=", "[", "]", "]", "()",
+        "a",
+        "b",
+        "c",
+        "d.e",
+        "x",
+        "y",
+        "inf",
+        "nan",
+        "1",
+        "2",
+        "0.5",
+        "1e30",
+        "3",
+        "true",
+        "false",
+        "\"s\"",
+        "\"\"",
+        "\"\\\\ \\\"\"",
+        "1",
+        "a",
+        "b",
+        "a",
+        "(",
+        "(",
+        "(",
+        ")",
+        ")",
+        ")",
+        ",",
+        ",",
+        "+",
+        "-",
+        "*",
+        "/",
+        "%",
+        "^",
+        "==",
+        "!=",
+        "<",
+        ">=",
+        "&&",
+        "||",
+        "!",
+        " ",
+        "min(",
+        "f(",
+        "f ",
+        "len(",
+        "if(true,",
+        "/**/",
+        ";",
+        "=",
+        "a =",
+        "b +=",
+        "[",
+        "]",
+        "]",
+        "()",
     ];
     const OPERATORS: [&str; 18] = ["+", "-", "*", "/", "%", "^", "==", "!=", "<", ">", "<=", ">=", "&&", "||", "=", "+=", ";", ","];
     let functions = [Function::new("f", |v| Ok(v.clone().into_owned()))];
@@ -135,9 +202,9 @@ fn an_expression_written_from_its_terms_is_the_same() {
         random ^= random << 13;
         random ^= random >> 7;
         random ^= random << 17;
-        (random >> 11) as usize % n
+        ((random >> 11) % n as u64) as usize
     };
-    let times = if cfg!(debug_assertions) { 40_000 } else { 1_000_000 };
+    let times = times(40_000, 1_000_000);
     let (mut same, mut parts, mut dependent) = (0, 0, 0);
     for turn in 0..times {
         let mut text = String::new();
@@ -174,7 +241,11 @@ fn an_expression_written_from_its_terms_is_the_same() {
             same += 1;
             // Each part of the text is that term when it stands alone. A few things can be written only after an operator,
             // such as `"x" ()`, where the value goes into the empty brackets.
-            for term in syntax.root().iter().filter(|term| !matches!(term.kind(), TermKind::Target(_))) {
+            // And the missing index in `a[]` is an empty list there, and a `-` that comes first takes one value.
+            let missing = |term: &Term<'_>| term.kind() == TermKind::Value(&Value::Empty) && term.text().starts_with('[');
+            let minus = |term: &Term<'_>| term.kind() == TermKind::Binary("-") && term.text().starts_with('-');
+            let depends = |term: &Term<'_>| matches!(term.kind(), TermKind::Target(_)) || missing(term) || minus(term);
+            for term in syntax.root().iter().filter(|term| !depends(term)) {
                 match compiler.compile(term.text()) {
                     Ok(alone) => assert_eq!(shape(alone.syntax().root()), shape(term), "{text}, {term:?}"),
                     Err(_) => dependent += 1,

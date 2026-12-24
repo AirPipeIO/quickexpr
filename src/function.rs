@@ -137,7 +137,7 @@ pub trait Argument {
 
 impl<T: FromValue> Argument for T {
     type Of<'v> = T;
-    fn of<'v>(value: &'v Value<'_>) -> Result<T, Error> {
+    fn of(value: &Value<'_>) -> Result<T, Error> {
         T::from_value(value)
     }
     fn takes() -> Types {

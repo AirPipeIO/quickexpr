@@ -10,9 +10,8 @@ use crate::token::Binary;
 /// Up to here a power of ten is a float exactly.
 const PLACES: usize = 22;
 
-const TENS: [f64; PLACES + 1] = [
-    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
-];
+const TENS: [f64; PLACES + 1] =
+    [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22];
 
 /// `digits / 10^places`, with no more than 15 digits and [`PLACES`] places.
 #[derive(Clone, Copy)]
@@ -27,8 +26,7 @@ impl Decimal {
     fn of(float: f64) -> Option<Self> {
         for (places, ten) in (0..).zip(TENS) {
             let digits = (float * ten).round();
-            // Also ends at `inf` and `nan`.
-            if !(digits.abs() < 1e15) {
+            if digits.is_nan() || digits.abs() >= 1e15 {
                 return None;
             }
             // Both are exact, so this is the float nearest to the decimal number.

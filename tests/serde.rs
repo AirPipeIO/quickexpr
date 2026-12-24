@@ -61,7 +61,10 @@ fn a_config() {
 fn variables_from_maps_in_maps() {
     let json = r#"{"order": {"price": 5, "lines": [{"n": 1}, 2], "empty": {}, "tags": ["a", ["b"]]}, "x": null}"#;
     let variables: Variables = from_str(json).unwrap();
-    assert_eq!(to_string(&variables).unwrap(), r#"{"order.lines.0.n":1,"order.lines.1":2,"order.price":5,"order.tags":["a",["b"]],"x":null}"#);
+    assert_eq!(
+        to_string(&variables).unwrap(),
+        r#"{"order.lines.0.n":1,"order.lines.1":2,"order.price":5,"order.tags":["a",["b"]],"x":null}"#
+    );
     assert!(from_str::<Variables>("[1]").is_err());
 }
 

@@ -1,8 +1,12 @@
 //! Generated expressions for the settings. What the answer must be comes from an interpreter written
 //! here, or from the same expression written without the setting, and not from the crate's own code.
 
+#[path = "common/times.rs"]
+mod times;
+
 use quickexpr::{Compiler, Error, Expr, Function, Value};
 use std::ops::Range;
+use times::times;
 
 /// xorshift64*, so a failure names a seed that gives it again.
 struct Rng(u64);
@@ -22,9 +26,9 @@ impl Rng {
     }
 }
 
-/// How many cases of each kind, for each of four threads: `CASES=1000000 cargo test --release`.
+/// How many cases of each kind, for each of four threads.
 fn cases() -> usize {
-    std::env::var("CASES").map_or(if cfg!(debug_assertions) { 4_000 } else { 60_000 }, |n| n.parse().unwrap())
+    times(4_000, 60_000)
 }
 
 fn on_threads(run: impl Fn(&mut Rng) + Sync) {

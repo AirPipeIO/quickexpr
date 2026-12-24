@@ -4,8 +4,7 @@
 use quickexpr::{Compiler, Error, Value, Variables};
 use std::io::{stdin, stdout, BufRead, Write};
 
-const CONSTANTS: [(&str, Value<'static>); 2] =
-    [("pi", Value::Float(std::f64::consts::PI)), ("e", Value::Float(std::f64::consts::E))];
+const CONSTANTS: [(&str, Value<'static>); 2] = [("pi", Value::Float(std::f64::consts::PI)), ("e", Value::Float(std::f64::consts::E))];
 const CALCULATOR: Compiler =
     Compiler::new().constants(&CONSTANTS).short_names().float_division().decimal().rust_numbers().untyped_variables().locate_errors();
 

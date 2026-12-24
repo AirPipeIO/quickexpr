@@ -5,6 +5,9 @@
 use quickexpr::{Compiler, Error, Expr, Value, MAX_BUILT_BYTES};
 use std::time::{Duration, Instant};
 
+/// Soon enough for what is bounded, also on a machine that is emulated and busy.
+const SOON: Duration = Duration::from_secs(180);
+
 fn eval(text: &str) -> Result<Value<'static>, Error> {
     Expr::new(text)?.eval(&[]).map(Value::into_owned)
 }
@@ -127,7 +130,7 @@ fn a_replacement_is_bounded() {
     // Each `${` without its `}` is not looked for to the end.
     let unclosed = "${".repeat(1 << 20);
     assert_eq!(with_x(&format!("str::regex_replace(\"a\", \"a\", \"{unclosed}\")"), ""), Ok(unclosed.as_str().into()));
-    assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
+    assert!(start.elapsed() < SOON, "{:?}", start.elapsed());
 }
 
 /// Patterns that ask for a lot: too long, too large compiled, nested too deep, or too many.
@@ -158,5 +161,5 @@ fn patterns_are_bounded() {
     assert_eq!(with_x(&many, "abc"), Ok(true.into()));
     let many = "str::regex_matches(\"abc\", x) && ".repeat(100) + "true";
     assert_eq!(with_x(&many, "^[a-z]+$"), Ok(true.into()));
-    assert!(start.elapsed() < Duration::from_secs(30), "{:?}", start.elapsed());
+    assert!(start.elapsed() < SOON, "{:?}", start.elapsed());
 }

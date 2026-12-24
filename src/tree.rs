@@ -291,12 +291,7 @@ impl Tree {
 pub(crate) fn parse(compiler: &Compiler<'_>, lexer: &mut Lexer<'_>) -> Result<(Tree, u32), Error> {
     let size = lexer.source.text.len().min(1 << 12);
     let tree = Tree { nodes: Vec::with_capacity(size / 3 + 4), spans: Vec::new(), locate: compiler.locate_errors, at: Span::NONE };
-    let mut builder = Builder {
-        tree,
-        open: Stack::new(0),
-        levels: Stack::new(Level { start: 0, value: 0 }),
-        edge: Vec::with_capacity(16),
-    };
+    let mut builder = Builder { tree, open: Stack::new(0), levels: Stack::new(Level { start: 0, value: 0 }), edge: Vec::with_capacity(16) };
     match builder.put(lexer, compiler.square_brackets) {
         Ok(root) => {
             builder.tree.widen(root);

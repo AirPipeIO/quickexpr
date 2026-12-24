@@ -284,12 +284,19 @@ impl<F: Fn(&str) -> Option<Types>> Checker<'_, F> {
                 Ok(Types::ANY)
             }
             TermKind::Chain => Ok(operands.last().copied().unwrap_or(Types::EMPTY)),
+            TermKind::Unclosed => Ok(operands.first().copied().unwrap_or(Types::EMPTY)),
         }
+    }
+
+    /// The value of a name in the compiler's constants, if it is one of them and no slot.
+    fn constant(&self, name: &str) -> Option<&Value<'_>> {
+        let (_, value) = self.compiler.constants.iter().rfind(|(constant, _)| *constant == name)?;
+        (!self.compiler.names.contains(&name)).then_some(value)
     }
 
     /// What a variable can be here. `None` if there is none of this name.
     fn read(&mut self, name: &str) -> Option<Types> {
-        if let Some((_, value)) = self.compiler.constants.iter().rfind(|(constant, _)| *constant == name) {
+        if let Some(value) = self.constant(name) {
             return Some(value.type_of().into());
         }
         if self.unnamed {
@@ -298,7 +305,7 @@ impl<F: Fn(&str) -> Option<Types>> Checker<'_, F> {
         if let Some(types) = self.variables.get(name) {
             return Some(*types);
         }
-        let late = || Some(Types::ANY).filter(|_| self.compiler.late_names.contains(&name));
+        let late = || self.compiler.late_names.contains(&name).then_some(Types::ANY);
         let types = (self.types)(name).or_else(late)?;
         self.variables.insert(name.into(), types);
         Some(types)
@@ -319,7 +326,7 @@ impl<F: Fn(&str) -> Option<Types>> Checker<'_, F> {
             self.unnamed = true;
             return Ok(Types::EMPTY);
         };
-        if self.compiler.constants.iter().any(|(constant, _)| *constant == name) {
+        if self.constant(name).is_some() {
             return Err((Error::ReadOnly, None));
         }
         let old = self.read(name);

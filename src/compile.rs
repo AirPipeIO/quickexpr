@@ -5,7 +5,7 @@ use crate::cell::{self, Cell, Few, Registers, Tag};
 use crate::error::{Error, Span};
 use crate::frame::fold;
 use crate::members::Members;
-use crate::program::{Code, Constants, Extra, Input, Named, Program, Setup, Step, Variable, FEW};
+use crate::program::{Again, Code, Constants, Extra, Input, Named, Program, Setup, Step, Variable, FEW};
 use crate::settings::unknown;
 use crate::stack::Stack;
 use crate::token::{Binary, Lexer, Name, Piece, Source, Text};
@@ -13,6 +13,7 @@ use crate::tree::{parse, Kind, Tree, Unary};
 use crate::value::Value;
 use crate::values::{spare, Values};
 use crate::{Compiler, Part};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -100,6 +101,8 @@ struct State {
     given: bool,
     /// It has a value, whatever was skipped before.
     certain: bool,
+    /// It was read, and how many assignments that a store can see there were then.
+    seen: Option<u32>,
     /// Its slot is among those that are read.
     read: bool,
     /// The number, from one, of the last in [`Lower::waits`] that is of this variable.
@@ -138,8 +141,13 @@ pub(crate) struct Lower<'c> {
     /// Where in `items` a variable was put that may be assigned to, and the number of the one before of the same
     /// variable, as in [`State::waits`].
     waits: Vec<(u32, u32)>,
-    /// How many of the first items are no variables that may be assigned to.
+    /// How many of the first items are no variables that may change.
     settled: usize,
+    /// Whether anything is assigned that a store can see, and how many times it was so far. After each of them a store
+    /// may have other values for any name.
+    tells: bool,
+    told: u32,
+    again: Vec<Again>,
     /// The variables that are certain to have a value by now, in the order they became it.
     certain: Vec<u32>,
     /// The slots that are loaded before the first step, and how many of them are for no variable.
@@ -159,6 +167,8 @@ pub(crate) struct Lower<'c> {
     lists: usize,
     /// Whether any constant is searched for a member.
     searches: bool,
+    /// Whether any constant is a text that was made of others.
+    grown: bool,
     #[cfg(feature = "regex")]
     patterns: crate::pattern::Patterns,
 }
@@ -243,6 +253,9 @@ impl<'c> Lower<'c> {
             states: Vec::new(),
             waits: Vec::new(),
             settled: 0,
+            tells: false,
+            told: 0,
+            again: Vec::new(),
             certain: Vec::new(),
             inputs: Stack::new(Input { slot: 0, to: 0 }),
             slots: 0,
@@ -254,6 +267,7 @@ impl<'c> Lower<'c> {
             at: Span::NONE,
             lists: 0,
             searches: false,
+            grown: false,
             #[cfg(feature = "regex")]
             patterns: Default::default(),
         }
@@ -285,6 +299,13 @@ impl<'c> Lower<'c> {
         {
             self.extra.patterns = std::mem::take(&mut self.patterns.all);
         }
+        if self.grown {
+            for text in &mut self.texts {
+                if let Value::String(Cow::Owned(text)) = text {
+                    text.shrink_to_fit();
+                }
+            }
+        }
         if self.searches {
             let lists = self.texts.iter().enumerate();
             let members = |(at, value): (usize, &Value<'_>)| Some((at, Members::of(value.as_tuple().ok()?)?));
@@ -309,6 +330,8 @@ impl<'c> Lower<'c> {
             setup: self.setup,
             extra: if self.extra.is_empty() { None } else { Some(Box::new(std::mem::take(&mut self.extra))) },
             floats: OnceLock::new(),
+            again: std::mem::take(&mut self.again).into(),
+            asking: OnceLock::new(),
         }
     }
 
@@ -400,7 +423,9 @@ impl<'c> Lower<'c> {
             // read in one go.
             let part = match node.kind {
                 Kind::Tuple => is_argument(tree, path),
-                Kind::Index => matches!(path.last(), Some(outer) if outer.done == 1 && matches!(tree[outer.node].kind, Kind::Index)),
+                Kind::Index if node.count == 2 => {
+                    matches!(path.last(), Some(outer) if outer.done == 1 && matches!(tree[outer.node].kind, Kind::Index))
+                }
                 _ => false,
             };
             if !part {
@@ -548,11 +573,15 @@ impl<'c> Lower<'c> {
                 match self.target(tree[target].kind) {
                     // That is a mistake.
                     Some(name) if self.constant_of(name).is_some() => {}
-                    Some(name) => drop(self.variable(name, true)),
+                    Some(name) => {
+                        let variable = self.variable(name, true);
+                        self.tells |= self.variables[variable as usize].slot.is_none();
+                    }
                     None => self.any_assigned = true,
                 }
             }
         }
+        self.tells |= self.any_assigned;
         if self.any_assigned {
             for name in self.compiler.names {
                 self.variable(name, true);
@@ -564,7 +593,14 @@ impl<'c> Lower<'c> {
                     }
                 }
             }
-            self.extra.fixed = self.compiler.constants.iter().map(|(name, _)| *name).filter(|name| self.constant_of(name).is_some()).map(Into::into).collect();
+            self.extra.fixed = self
+                .compiler
+                .constants
+                .iter()
+                .map(|(name, _)| *name)
+                .filter(|name| self.constant_of(name).is_some())
+                .map(Into::into)
+                .collect();
             for variable in 0..self.variables.len() as u32 {
                 self.read_slot(variable);
             }
@@ -610,7 +646,7 @@ impl<'c> Lower<'c> {
         self.known.add(name, variable);
         self.variables.push(Variable { name: name.into(), slot, assigned, reads: 0 });
         let given = slot.is_some() || self.any_assigned || self.compiler.late_names.contains(&name);
-        self.states.push(State { given, certain: slot.is_some(), read: false, waits: 0 });
+        self.states.push(State { given, certain: slot.is_some(), seen: None, read: false, waits: 0 });
         variable
     }
 
@@ -646,11 +682,64 @@ impl<'c> Lower<'c> {
             self.set_certain(variable);
             self.states[variable as usize].given = given;
         }
+        self.see(variable);
         Ok(())
     }
 
-    /// Copy the variables that wait to be read to registers, but for the last `but` items. Those that are never
-    /// assigned to can wait.
+    /// Whether the value of a variable may change, by the expression or by a store.
+    fn changes(&self, variable: u32) -> bool {
+        let Variable { assigned, slot, .. } = self.variables[variable as usize];
+        assigned || self.tells && slot.is_none()
+    }
+
+    /// Note that a variable is read, and whether that is again after something was assigned.
+    fn see(&mut self, variable: u32) {
+        if !self.tells || self.variables[variable as usize].slot.is_some() {
+            return;
+        }
+        let stale = self.is_stale(variable);
+        if stale {
+            self.keep_waiting(variable, 0);
+            self.again.push(Again { step: self.steps.len() as u32, variable, span: self.at });
+        }
+        // What is only read in a branch may still have to be when the branch is skipped.
+        if !stale || self.branches.is_empty() {
+            self.states[variable as usize].seen = Some(self.told);
+        }
+    }
+
+    fn is_stale(&self, variable: u32) -> bool {
+        self.states[variable as usize].seen.is_some_and(|seen| seen != self.told)
+    }
+
+    /// Something was assigned: to this variable, or to one that only an evaluation knows.
+    fn tell(&mut self, variable: Option<u32>) {
+        if variable.is_some_and(|variable| self.variables[variable as usize].slot.is_some()) {
+            return;
+        }
+        self.told += 1;
+        if let Some(variable) = variable {
+            // A store is asked for it at once.
+            let was = self.states[variable as usize].seen;
+            if self.branches.is_empty() || was.map_or(true, |was| was == self.told - 1) {
+                self.states[variable as usize].seen = Some(self.told);
+            }
+        }
+    }
+
+    /// Copy a variable to a register for each time that it waits to be read, but for the last `but` items.
+    fn keep_waiting(&mut self, variable: u32, but: usize) {
+        let mut waits = std::mem::take(&mut self.states[variable as usize].waits);
+        while let Some((at, before)) = waits.checked_sub(1).map(|waits| self.waits[waits as usize]) {
+            if (at as usize) < self.items.len() - but && matches!(self.items[at as usize], Item::Variable(there) if there == variable) {
+                self.keep_one(at as usize, variable);
+            }
+            waits = before;
+        }
+    }
+
+    /// Copy the variables that wait to be read to registers, but for the last `but` items. Those that never change can
+    /// wait.
     fn keep_all(&mut self, but: usize) {
         if self.variables.is_empty() {
             return;
@@ -658,7 +747,7 @@ impl<'c> Lower<'c> {
         let end = self.items.len().saturating_sub(but);
         for at in self.settled..end {
             if let Item::Variable(variable) = self.items[at] {
-                if self.variables[variable as usize].assigned {
+                if self.changes(variable) {
                     self.keep_one(at, variable);
                 }
             }
@@ -822,7 +911,9 @@ impl<'c> Lower<'c> {
     fn is_case(&mut self, code: Code, a: u32, b: u32) -> bool {
         let (here, to) = (self.steps.len(), self.next());
         // An error of that step has another place than one of this.
-        let Some(last) = self.steps.last_mut().filter(|_| self.joined != here && !self.compiler.locate_errors) else { return false };
+        // Nothing may come between them.
+        let between = self.joined == here || self.again.last().is_some_and(|again| again.step as usize == here);
+        let Some(last) = self.steps.last_mut().filter(|_| !between && !self.compiler.locate_errors) else { return false };
         let other = if last.to == a { b } else { a };
         let is_case = last.code == Code::Make && matches!(last.function, Builtin::Lowercase | Builtin::Uppercase);
         if !is_case || (last.to != a && last.to != b) || other == last.to {
@@ -891,29 +982,38 @@ impl<'c> Lower<'c> {
         let mut values: Vec<_> = (0..n).map(|_| self.pop().unwrap_or(Value::Empty)).collect();
         values.reverse();
         let size = n.saturating_mul(std::mem::size_of::<Value>());
-        let value = if step.code == Code::Tuple && !self.setup.deep && size <= self.setup.max_built.min(self.setup.max_held) {
+        let most = self.setup.max_built.min(self.setup.max_held);
+        let value = if step.code == Code::Tuple && !self.setup.deep && size <= most {
             Value::Tuple(values)
+        } else if step.code == Code::Add && join(&mut values, most) {
+            self.grown = true;
+            values.swap_remove(0)
         } else {
             let (constants, texts) = split(values);
-            fold(step, &Program {
-                text: Box::default(),
-                slots: Box::default(),
-                square: false,
-                rust_numbers: false,
-                steps: Box::default(),
-                end: 0,
-                inputs: Box::default(),
-                constants: Constants::Many(constants.into(), n),
-                texts,
-                operands: (1..=n as u32).collect(),
-                variables: Box::default(),
-                needs: 0,
-                written: 1,
-                registers: 1 + n,
-                setup: self.setup,
-                extra: None,
-                floats: OnceLock::new(),
-            })?
+            fold(
+                step,
+                &Program {
+                    text: Box::default(),
+                    slots: Box::default(),
+                    square: false,
+                    rust_numbers: false,
+                    steps: Box::default(),
+                    end: 0,
+                    inputs: Box::default(),
+                    constants: Constants::Many(constants.into(), n),
+                    texts,
+                    operands: (1..=n as u32).collect(),
+                    variables: Box::default(),
+                    needs: 0,
+                    written: 1,
+                    registers: 1 + n,
+                    setup: self.setup,
+                    extra: None,
+                    floats: OnceLock::new(),
+                    again: Box::default(),
+                    asking: OnceLock::new(),
+                },
+            )?
         };
         self.push_constant(value);
         Ok(())
@@ -924,7 +1024,7 @@ impl<'c> Lower<'c> {
     fn pattern(&mut self, function: Builtin, n: usize) -> Option<u32> {
         let Some(Item::Constant(pattern)) = self.items[self.items.len() - n..].get(1) else { return None };
         let cell = self.constants[*pattern as usize];
-        let Some(pattern) = self.texts.get(cell.bits as usize).filter(|_| cell.tag == Tag::Constant) else { return None };
+        let pattern = self.texts.get(cell.bits as usize).filter(|_| cell.tag == Tag::Constant)?;
         match (function, n, pattern) {
             (Builtin::RegexMatches, 2, Value::String(pattern)) | (Builtin::RegexReplace, 3, Value::String(pattern)) => {
                 self.patterns.add(pattern)
@@ -1030,7 +1130,7 @@ impl<'c> Lower<'c> {
     pub(crate) fn read_variable(&mut self, variable: u32) -> Result<(), Error> {
         self.load(variable)?;
         self.variables[variable as usize].reads += 1;
-        if self.variables[variable as usize].assigned {
+        if self.changes(variable) {
             self.settled = self.settled.min(self.items.len());
             let state = &mut self.states[variable as usize];
             self.waits.push((self.items.len() as u32, std::mem::replace(&mut state.waits, self.waits.len() as u32 + 1)));
@@ -1113,16 +1213,11 @@ impl<'c> Lower<'c> {
             self.extra.named.push(Named { operator, name, value });
             self.step_with(Code::AssignNamed, self.next(), None, self.extra.named.len() as u32 - 1);
             self.registers = self.registers.max(self.next() + 1);
+            self.tell(None);
             self.push_cell(Cell::EMPTY);
             return Ok(());
         };
-        let mut waits = std::mem::take(&mut self.states[variable as usize].waits);
-        while let Some((at, before)) = waits.checked_sub(1).map(|waits| self.waits[waits as usize]) {
-            if (at as usize) < self.items.len() - 2 && matches!(self.items[at as usize], Item::Variable(there) if there == variable) {
-                self.keep_one(at as usize, variable);
-            }
-            waits = before;
-        }
+        self.keep_waiting(variable, 2);
         self.read_slot(variable);
         if operator.is_some() {
             self.load(variable)?;
@@ -1136,6 +1231,7 @@ impl<'c> Lower<'c> {
         self.pop();
         self.step(Code::Assign, variable, Some(value), None);
         self.set_certain(variable);
+        self.tell(Some(variable));
         self.push_cell(Cell::EMPTY);
         Ok(())
     }
@@ -1197,6 +1293,18 @@ fn is_argument(tree: &Tree, path: &[Visit]) -> bool {
     false
 }
 
+/// Add the second of two texts to the first, unless they come to more bytes than this. A text in many pieces grows in
+/// place, as copying it for each would take longer and longer.
+fn join(values: &mut [Value<'static>], most: usize) -> bool {
+    match values {
+        [Value::String(text), Value::String(more)] if text.len().saturating_add(more.len()) <= most => {
+            text.to_mut().push_str(more);
+            true
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1222,16 +1330,59 @@ mod tests {
         let functions = [Function::new("tax", |v| Ok(v.clone().into_owned()))];
         let compiler = Compiler::new().names(&["a", "b", "order.price"]).functions(&functions);
         for text in [
-            "a + b * 2", "(a + b) * 2 - -a", "!(a > 1) && b == \"x\" || a <= b", "2 ^ 3 ^ 2", "-a ^ 2", "2 ^ -a", "- - 1", "!!true",
-            "order.price * 1.1", "unknown + a", "min(a, b, 3)", "contains((1, 2, 3), a)", "len(\"abc\") > a", "tax(a)", "tax(1, 2)",
-            "tax((1, 2))", "late(a) + late(a, b)", "if(a > 1, \"x\", b)", "round(a * (b + 1)) / 2", "(1, (2, a), \"x\\\"\")", "((((a))))", "a ^ -b ^ 2", "a ^ -b * 2", "2 * -a ^ b",
-            "str::to_lowercase(a) == \"x\"", "/* a */ a // b", "a // b", "1e-3 + a",
+            "a + b * 2",
+            "(a + b) * 2 - -a",
+            "!(a > 1) && b == \"x\" || a <= b",
+            "2 ^ 3 ^ 2",
+            "-a ^ 2",
+            "2 ^ -a",
+            "- - 1",
+            "!!true",
+            "order.price * 1.1",
+            "unknown + a",
+            "min(a, b, 3)",
+            "contains((1, 2, 3), a)",
+            "len(\"abc\") > a",
+            "tax(a)",
+            "tax(1, 2)",
+            "tax((1, 2))",
+            "late(a) + late(a, b)",
+            "if(a > 1, \"x\", b)",
+            "round(a * (b + 1)) / 2",
+            "(1, (2, a), \"x\\\"\")",
+            "((((a))))",
+            "a ^ -b ^ 2",
+            "a ^ -b * 2",
+            "2 * -a ^ b",
+            "str::to_lowercase(a) == \"x\"",
+            "/* a */ a // b",
+            "a // b",
+            "1e-3 + a",
         ] {
             assert!(check(&compiler, &[Part::Text(text)]).is_some(), "{text}");
         }
         for text in [
-            "", "()", "a = 1", "a = 1 + a", "1; 2", "1, 2", "len a", "len()", "min((1, 2))", "a b", "(a", "a)", "a +", "+ a", "(1,)", "f(a) b", "\"a\" * 2 == a",
-            "a/**/b + 1", "\"\\q\"", "a & b", "1 / 0",
+            "",
+            "()",
+            "a = 1",
+            "a = 1 + a",
+            "1; 2",
+            "1, 2",
+            "len a",
+            "len()",
+            "min((1, 2))",
+            "a b",
+            "(a",
+            "a)",
+            "a +",
+            "+ a",
+            "(1,)",
+            "f(a) b",
+            "\"a\" * 2 == a",
+            "a/**/b + 1",
+            "\"\\q\"",
+            "a & b",
+            "1 / 0",
         ] {
             assert!(check(&compiler, &[Part::Text(text)]).is_none(), "{text}");
         }
@@ -1244,9 +1395,67 @@ mod tests {
     #[test]
     fn the_same_as_with_a_tree() {
         const PIECES: [&str; 61] = [
-            "a", "b", "c", "d.e", "x", "y", "min", "len", "f", "g", "late", "if", "1", "2", "0.5", "1e", "3", "true", "false", "\"s\"", "\"\"",
-            "\"\\\\\"", "(", "(", "(", "(", ")", ")", ")", ")", ")", ",", ",", "+", "-", "-", "*", "/", "%", "^", "^", "==", "!=", "<", ">=", "&&",
-            "||", "!", " ", " ", "min(", "max(", "f(", "late(", "contains((", "str::from(", "/**/", ";", "=", "[", "]",
+            "a",
+            "b",
+            "c",
+            "d.e",
+            "x",
+            "y",
+            "min",
+            "len",
+            "f",
+            "g",
+            "late",
+            "if",
+            "1",
+            "2",
+            "0.5",
+            "1e",
+            "3",
+            "true",
+            "false",
+            "\"s\"",
+            "\"\"",
+            "\"\\\\\"",
+            "(",
+            "(",
+            "(",
+            "(",
+            ")",
+            ")",
+            ")",
+            ")",
+            ")",
+            ",",
+            ",",
+            "+",
+            "-",
+            "-",
+            "*",
+            "/",
+            "%",
+            "^",
+            "^",
+            "==",
+            "!=",
+            "<",
+            ">=",
+            "&&",
+            "||",
+            "!",
+            " ",
+            " ",
+            "min(",
+            "max(",
+            "f(",
+            "late(",
+            "contains((",
+            "str::from(",
+            "/**/",
+            ";",
+            "=",
+            "[",
+            "]",
         ];
         const OPERATORS: [&str; 14] = ["+", "-", "*", "/", "%", "^", "==", "!=", "<", ">", "<=", ">=", "&&", "||"];
         let functions = [Function::new("f", |v| Ok(v.clone().into_owned())), Function::new("len", |_| Ok(Value::Empty))];
@@ -1270,10 +1479,10 @@ mod tests {
             random ^= random << 13;
             random ^= random >> 7;
             random ^= random << 17;
-            random as usize % n
+            (random % n as u64) as usize
         };
         let mut straight = 0;
-        let times = if cfg!(debug_assertions) { 40_000 } else { 1_000_000 };
+        let times = crate::times::times(40_000, 1_000_000);
         for turn in 0..times {
             let mut parts = Vec::new();
             if turn % 3 == 0 {
