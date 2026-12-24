@@ -95,11 +95,13 @@
 //!
 //! # Features
 //!
-//! Both are off by default, and the crate has no dependencies without them.
+//! All are off by default, and the crate has no dependencies without them.
 //!
 //! - `regex`: `str::regex_matches` and `str::regex_replace`, with the `regex` crate. A pattern written
 //!   in the expression is compiled once, with it.
 //! - `rand`: `random`, with the `rand` crate.
+//! - `serde`: an [`Expr`], a [`Value`] and [`Variables`] can be read and written, and
+//!   `Variables::from_serialize` makes variables of the fields of any struct.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs, rustdoc::broken_intra_doc_links)]
@@ -120,6 +122,8 @@ mod pattern;
 mod program;
 mod run;
 mod settings;
+#[cfg(feature = "serde")]
+mod serde;
 mod source;
 mod stack;
 mod token;
