@@ -1,8 +1,8 @@
 //! The built-in functions.
 
 /// How a function takes its argument, and what it is.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum Builtin {
+#[derive(Clone, Copy)]
+pub(crate) enum Kind {
     /// A number to a float.
     Float(fn(f64) -> f64),
     /// Two numbers to a float.
@@ -36,68 +36,116 @@ pub(crate) enum Builtin {
     Random,
 }
 
+macro_rules! builtins {
+    ($($(#[$feature:meta])? $function:ident $name:literal $kind:expr,)*) => {
+        /// A built-in function, in one byte.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[repr(u8)]
+        pub(crate) enum Builtin {
+            $($(#[$feature])? $function,)*
+        }
+
+        impl Builtin {
+            /// The functions, in the order of their numbers.
+            const KINDS: &'static [Kind] = {
+                use Kind::*;
+                &[$($(#[$feature])? $kind,)*]
+            };
+
+            pub(crate) fn by_name(name: &str) -> Option<Self> {
+                match name {
+                    $($(#[$feature])? $name => Some(Builtin::$function),)*
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+builtins! {
+    Ln "math::ln" Float(f64::ln),
+    Log "math::log" Floats(f64::log),
+    Log2 "math::log2" Float(f64::log2),
+    Log10 "math::log10" Float(f64::log10),
+    Exp "math::exp" Float(f64::exp),
+    Exp2 "math::exp2" Float(f64::exp2),
+    Pow "math::pow" Floats(f64::powf),
+    Cos "math::cos" Float(f64::cos),
+    Acos "math::acos" Float(f64::acos),
+    Cosh "math::cosh" Float(f64::cosh),
+    Acosh "math::acosh" Float(f64::acosh),
+    Sin "math::sin" Float(f64::sin),
+    Asin "math::asin" Float(f64::asin),
+    Sinh "math::sinh" Float(f64::sinh),
+    Asinh "math::asinh" Float(f64::asinh),
+    Tan "math::tan" Float(f64::tan),
+    Atan "math::atan" Float(f64::atan),
+    Tanh "math::tanh" Float(f64::tanh),
+    Atanh "math::atanh" Float(f64::atanh),
+    Atan2 "math::atan2" Floats(f64::atan2),
+    Sqrt "math::sqrt" Float(f64::sqrt),
+    Cbrt "math::cbrt" Float(f64::cbrt),
+    Hypot "math::hypot" Floats(f64::hypot),
+    Floor "floor" Float(f64::floor),
+    Round "round" Float(f64::round),
+    Ceil "ceil" Float(f64::ceil),
+    IsNan "math::is_nan" Test(f64::is_nan),
+    IsFinite "math::is_finite" Test(f64::is_finite),
+    IsInfinite "math::is_infinite" Test(f64::is_infinite),
+    IsNormal "math::is_normal" Test(f64::is_normal),
+    Abs "math::abs" Abs,
+    TypeOf "typeof" TypeOf,
+    Min "min" Min,
+    Max "max" Max,
+    // No expression can write these names: the compiler puts the functions in the place of the two above.
+    IntegerMin "min of integers" IntegerMin,
+    IntegerMax "max of integers" IntegerMax,
+    If "if" If,
+    Contains "contains" Contains,
+    ContainsAny "contains_any" ContainsAny,
+    Len "len" Len,
+    Lowercase "str::to_lowercase" Lowercase,
+    Uppercase "str::to_uppercase" Uppercase,
+    Trim "str::trim" Trim,
+    Text "str::from" Text,
+    Substring "str::substring" Substring,
+    #[cfg(feature = "regex")] RegexMatches "str::regex_matches" RegexMatches,
+    #[cfg(feature = "regex")] RegexReplace "str::regex_replace" RegexReplace,
+    #[cfg(feature = "rand")] Random "random" Random,
+    BitAnd "bitand" Ints(|a, b| a & b),
+    BitOr "bitor" Ints(|a, b| a | b),
+    BitXor "bitxor" Ints(|a, b| a ^ b),
+    BitNot "bitnot" BitNot,
+    // The low six bits of the count, whatever the build.
+    Shl "shl" Ints(|a, b| a.wrapping_shl(b as u32)),
+    Shr "shr" Ints(|a, b| a.wrapping_shr(b as u32)),
+}
+
 impl Builtin {
-    pub(crate) fn by_name(name: &str) -> Option<Self> {
-        use Builtin::*;
-        Some(match name {
-            "math::ln" => Float(f64::ln),
-            "math::log" => Floats(f64::log),
-            "math::log2" => Float(f64::log2),
-            "math::log10" => Float(f64::log10),
-            "math::exp" => Float(f64::exp),
-            "math::exp2" => Float(f64::exp2),
-            "math::pow" => Floats(f64::powf),
-            "math::cos" => Float(f64::cos),
-            "math::acos" => Float(f64::acos),
-            "math::cosh" => Float(f64::cosh),
-            "math::acosh" => Float(f64::acosh),
-            "math::sin" => Float(f64::sin),
-            "math::asin" => Float(f64::asin),
-            "math::sinh" => Float(f64::sinh),
-            "math::asinh" => Float(f64::asinh),
-            "math::tan" => Float(f64::tan),
-            "math::atan" => Float(f64::atan),
-            "math::tanh" => Float(f64::tanh),
-            "math::atanh" => Float(f64::atanh),
-            "math::atan2" => Floats(f64::atan2),
-            "math::sqrt" => Float(f64::sqrt),
-            "math::cbrt" => Float(f64::cbrt),
-            "math::hypot" => Floats(f64::hypot),
-            "floor" => Float(f64::floor),
-            "round" => Float(f64::round),
-            "ceil" => Float(f64::ceil),
-            "math::is_nan" => Test(f64::is_nan),
-            "math::is_finite" => Test(f64::is_finite),
-            "math::is_infinite" => Test(f64::is_infinite),
-            "math::is_normal" => Test(f64::is_normal),
-            "math::abs" => Abs,
-            "typeof" => TypeOf,
-            "min" => Min,
-            "max" => Max,
-            "if" => If,
-            "contains" => Contains,
-            "contains_any" => ContainsAny,
-            "len" => Len,
-            "str::to_lowercase" => Lowercase,
-            "str::to_uppercase" => Uppercase,
-            "str::trim" => Trim,
-            "str::from" => Text,
-            "str::substring" => Substring,
+    #[inline(always)]
+    pub(crate) fn kind(self) -> Kind {
+        Self::KINDS[self as usize]
+    }
+
+    /// Whether it takes two values, so that a call with two needs no list of them.
+    pub(crate) fn takes_two(self) -> bool {
+        match self.kind() {
+            Kind::Floats(_) | Kind::Ints(_) | Kind::Contains | Kind::ContainsAny | Kind::Substring => true,
+            Kind::Min | Kind::Max | Kind::IntegerMin | Kind::IntegerMax => true,
             #[cfg(feature = "regex")]
-            "str::regex_matches" => RegexMatches,
-            #[cfg(feature = "regex")]
-            "str::regex_replace" => RegexReplace,
+            Kind::RegexMatches => true,
+            _ => false,
+        }
+    }
+
+    /// Whether a call with one value always makes a string, or a random number.
+    pub(crate) fn makes(self) -> bool {
+        match self.kind() {
+            Kind::TypeOf | Kind::Lowercase | Kind::Uppercase | Kind::Trim | Kind::Text => true,
             #[cfg(feature = "rand")]
-            "random" => Random,
-            "bitand" => Ints(|a, b| a & b),
-            "bitor" => Ints(|a, b| a | b),
-            "bitxor" => Ints(|a, b| a ^ b),
-            "bitnot" => BitNot,
-            // The low six bits of the count, whatever the build.
-            "shl" => Ints(|a, b| a.wrapping_shl(b as u32)),
-            "shr" => Ints(|a, b| a.wrapping_shr(b as u32)),
-            _ => return None,
-        })
+            Kind::Random => true,
+            _ => false,
+        }
     }
 
     /// Whether a call with constants is worked out when it is compiled. A random number is a new one

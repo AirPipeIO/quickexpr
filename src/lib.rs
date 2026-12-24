@@ -105,17 +105,22 @@
 #![deny(missing_docs, rustdoc::broken_intra_doc_links)]
 
 mod builtin;
+mod cell;
 mod compile;
 mod compiler;
 mod error;
+mod frame;
 mod function;
+mod ops;
 #[cfg(feature = "regex")]
 mod pattern;
+mod program;
 mod run;
 mod settings;
 mod token;
 mod tree;
 mod value;
+mod values;
 
 #[doc = include_str!("../LANGUAGE.md")]
 pub mod language {}
@@ -151,7 +156,7 @@ pub const MAX_NESTING: usize = 256;
 ///
 /// Parts of the expression made only of constants were worked out when it was compiled.
 #[derive(Clone, Debug)]
-pub struct Expr(run::Program);
+pub struct Expr(program::Program);
 
 impl Expr {
     /// Compile an expression that takes no values.
@@ -171,11 +176,11 @@ impl Expr {
     /// Values past the last slot are ignored, and a slot without one is an [`Error::MissingSlot`].
     #[inline]
     pub fn eval<'a>(&'a self, slots: &'a [Value<'a>]) -> Result<Value<'a>, Error> {
-        self.0.run(slots, run::Nobody)
+        self.0.run(slots)
     }
     /// Evaluate to a boolean; anything else is an error.
     #[inline]
     pub fn eval_bool(&self, slots: &[Value<'_>]) -> Result<bool, Error> {
-        self.eval(slots)?.as_bool()
+        self.0.run_to_bool(slots)
     }
 }

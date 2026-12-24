@@ -1,0 +1,284 @@
+//! What a compiled expression is: a list of steps in the order they are evaluated.
+//!
+//! Every value that a step reads or writes is in a register, so that a step finds its operands without
+//! asking what they are, nothing is copied to be compared or calculated with, and nothing recurses. The
+//! registers are, in this order: the variables, what steps leave for later steps, the slots that are read,
+//! and the constants. The last two are filled before the first step.
+
+use crate::builtin::Builtin;
+use crate::cell::{Cell, Few};
+use crate::error::{Error, Span};
+use crate::function::Function;
+use crate::token::Binary;
+use crate::value::Value;
+use crate::MAX_NESTING;
+
+/// What a step does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Code {
+    /// Work on `a` and `b`. The operators are those of [`Binary`].
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Pow,
+    Eq,
+    Ne,
+    Gt,
+    Lt,
+    Ge,
+    Le,
+    And,
+    Or,
+    FloatDiv,
+    AndThen,
+    OrElse,
+    /// Work on `a`.
+    Neg,
+    Not,
+    Copy,
+    /// Call a function with `a`.
+    Call,
+    /// Call a function whose argument is written as a list, which is then never built. The members are `a`
+    /// and `b`,
+    CallTwo,
+    /// or the `b` operands from place `a` in [`Program::operands`].
+    CallMany,
+    /// Whether the list `a` has the member `b`.
+    Contains,
+    /// Whether the regular expression that was compiled with the expression as number `b` matches `a`.
+    #[cfg_attr(not(feature = "regex"), allow(dead_code))]
+    Matches,
+    /// The value of slot `b`, or constant `b`, for a step that may be skipped.
+    Slot,
+    Constant,
+    /// Make sure that the variable `to` has a value.
+    Load,
+    /// The member of the first operand at the index that the second is, the member of that at the index
+    /// that the third is, and so on.
+    Index,
+    /// Give the variable `to` the value `a`.
+    Assign,
+    /// Go on at `b` unless `a` is true.
+    Unless,
+    /// Go on at `b` with this as the result if `a` is it. The first is `&&`, which stops at a false left,
+    /// and the second is `||`.
+    IfFalse,
+    IfTrue,
+    /// Go on at `b`.
+    Jump,
+    /// Call a function with `a` that makes a string. This and what follows is always work for a
+    /// [`Frame`](crate::frame::Frame).
+    Make,
+    /// Replace what number `b` matches. There are three operands from place `a`.
+    #[cfg_attr(not(feature = "regex"), allow(dead_code))]
+    Replace,
+    /// A call with `a` of the caller's function at place `b` in [`Extra::functions`].
+    Custom,
+    /// A call with `a` of a function that the evaluation's caller may have, by its name in [`Extra::late`].
+    Late,
+    /// The value that the evaluation's caller has for the name at `b` in [`Extra::late`].
+    Read,
+    /// A list of many operands.
+    Tuple,
+    /// The text of many operands, one after the other.
+    Join,
+    /// An assignment to a name that is only known now: the one at `b` in [`Extra::named`].
+    AssignNamed,
+    /// The error at `b` in [`Extra::failures`]. An expression that is wrong is one when it is evaluated,
+    /// where the mistake is, unless its compiler is strict.
+    Fail,
+}
+
+/// The operators, in the order of the codes.
+const OPERATORS: [(Code, Binary); 17] = [
+    (Code::Add, Binary::Add),
+    (Code::Sub, Binary::Sub),
+    (Code::Mul, Binary::Mul),
+    (Code::Div, Binary::Div),
+    (Code::Rem, Binary::Rem),
+    (Code::Pow, Binary::Pow),
+    (Code::Eq, Binary::Eq),
+    (Code::Ne, Binary::Ne),
+    (Code::Gt, Binary::Gt),
+    (Code::Lt, Binary::Lt),
+    (Code::Ge, Binary::Ge),
+    (Code::Le, Binary::Le),
+    (Code::And, Binary::And),
+    (Code::Or, Binary::Or),
+    (Code::FloatDiv, Binary::FloatDiv),
+    (Code::AndThen, Binary::AndThen),
+    (Code::OrElse, Binary::OrElse),
+];
+
+const _: () = {
+    let mut at = 0;
+    while at < OPERATORS.len() {
+        assert!(OPERATORS[at].0 as usize == at && OPERATORS[at].1 as usize == at);
+        at += 1;
+    }
+};
+
+impl From<Binary> for Code {
+    fn from(operator: Binary) -> Self {
+        OPERATORS[operator as usize].0
+    }
+}
+
+impl Code {
+    pub(crate) fn operator(self) -> Option<Binary> {
+        OPERATORS.get(self as usize).map(|(_, operator)| *operator)
+    }
+
+    /// Whether it always makes a string or a list, or asks the host.
+    #[inline(always)]
+    pub(crate) fn makes(self) -> bool {
+        self as u8 >= Code::Make as u8
+    }
+
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Step {
+    pub code: Code,
+    pub function: Builtin,
+    pub to: u32,
+    pub a: u32,
+    pub b: u32,
+}
+
+/// Four of them fit into a line of the processor's cache.
+const _: () = assert!(std::mem::size_of::<Step>() == 16);
+
+/// An assignment to a name that the expression makes: `("a" + "b") += 1`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Named {
+    pub operator: Option<Binary>,
+    /// The registers of both.
+    pub name: u32,
+    pub value: u32,
+}
+
+/// What few expressions have.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Extra {
+    /// The caller's functions, one for each call.
+    pub functions: Vec<Function>,
+    /// The names that are looked up at each evaluation, one for each time that they are.
+    pub late: Vec<Box<str>>,
+    pub named: Vec<Named>,
+    pub failures: Vec<Error>,
+    /// Where each step is in the text and then the end, if errors are to say it.
+    pub spans: Vec<Span>,
+    /// The regular expressions that are part of the expression.
+    #[cfg(feature = "regex")]
+    pub patterns: Vec<regex::Regex>,
+}
+
+impl Extra {
+    pub(crate) fn is_empty(&self) -> bool {
+        #[cfg(feature = "regex")]
+        if !self.patterns.is_empty() {
+            return false;
+        }
+        let Self { functions, late, named, failures, spans, .. } = self;
+        functions.is_empty() && late.is_empty() && named.is_empty() && failures.is_empty() && spans.is_empty()
+    }
+}
+
+/// What an evaluation has to know beside its steps.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Setup {
+    /// The most bytes of strings and lists that it may build in all.
+    pub max_built: usize,
+    /// The most of them that there may be at one time, beside what the values given take.
+    pub max_held: usize,
+    /// The most lists inside each other.
+    pub max_nesting: usize,
+    /// Whether an assignment may change the type of a variable.
+    pub untyped: bool,
+    /// Whether the expression has enough lists, or gets values from others that may have them, to put more
+    /// than `max_nesting` inside each other.
+    pub deep: bool,
+}
+
+/// A variable that the expression assigns to. Its register is the one of its own number.
+#[derive(Clone, Debug)]
+pub(crate) struct Variable {
+    pub name: Box<str>,
+    /// The slot it starts from, if the compiler was given its name.
+    pub slot: Option<u32>,
+}
+
+/// A slot that is read before the first step, and the register for its value.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Input {
+    pub slot: u32,
+    pub to: u32,
+}
+
+/// Programs that need no more registers than this are ready to run: see [`Constants::Few`].
+pub(crate) const FEW: usize = 16;
+
+/// The numbers and booleans that an expression writes, and where in [`Program::texts`] its strings and lists
+/// are.
+#[derive(Clone, Debug)]
+pub(crate) enum Constants {
+    /// The registers of an evaluation as it starts, but for the slots.
+    Few(Few<FEW>),
+    /// All of them, and how many of the first have registers, the last there are.
+    Many(Box<[Cell]>, usize),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Program {
+    pub steps: Box<[Step]>,
+    /// The register of the result.
+    pub end: u32,
+    pub inputs: Box<[Input]>,
+    pub constants: Constants,
+    /// The strings and lists that the expression writes.
+    pub texts: Box<[Value<'static>]>,
+    pub operands: Box<[u32]>,
+    pub variables: Box<[Variable]>,
+    /// How many slots an evaluation must give.
+    pub needs: usize,
+    /// The registers that steps write, and all of them.
+    pub written: usize,
+    pub registers: usize,
+    pub setup: Setup,
+    pub extra: Option<Box<Extra>>,
+}
+
+impl Setup {
+    pub(crate) fn too_deep(&self) -> Error {
+        match self.max_nesting {
+            MAX_NESTING => Error::TooDeep,
+            most => Error::TooNested(most),
+        }
+    }
+}
+
+impl Program {
+    pub(crate) fn extra(&self) -> &Extra {
+        self.extra.as_deref().expect("a step that needs them was made with them")
+    }
+
+    /// The operands of a step that takes any number.
+    pub(crate) fn many(&self, step: Step) -> &[u32] {
+        let n = if step.code == Code::Replace { 3 } else { step.b as usize };
+        &self.operands[step.a as usize..][..n]
+    }
+
+    /// The slots that are read, in the order they are.
+    pub(crate) fn reads(&self) -> impl Iterator<Item = usize> + '_ {
+        let later = self.steps.iter().filter(|step| step.code == Code::Slot).map(|step| step.b);
+        self.inputs.iter().map(|input| input.slot).chain(later).map(|slot| slot as usize)
+    }
+
+    /// Whether a register is that of a variable.
+    pub(crate) fn is_variable(&self, register: u32) -> bool {
+        (register as usize) < self.variables.len()
+    }
+}

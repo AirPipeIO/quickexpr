@@ -88,8 +88,13 @@ fn every_function_is_documented() {
         .filter_map(|line| line.strip_prefix("| `")?.split_once('(').map(|(name, _)| name))
         .filter(|name| name.chars().all(|c| c.is_alphanumeric() || "_:".contains(c)))
         .collect();
-    let source = include_str!("../src/builtin.rs");
-    let exist: BTreeSet<&str> =
-        source.lines().filter_map(|line| line.trim().strip_prefix('"')?.split_once("\" => ").map(|(name, _)| name)).collect();
+    // A line of the table is `Name "name" kind,`. A name with a space is none that an expression can write.
+    let table = include_str!("../src/builtin.rs").split_once("\nbuiltins! {\n").unwrap().1;
+    let exist: BTreeSet<&str> = table
+        .lines()
+        .take_while(|line| *line != "}")
+        .filter_map(|line| line.trim_start().split('"').rev().nth(1))
+        .filter(|name| !name.contains(' '))
+        .collect();
     assert_eq!(documented, exist);
 }

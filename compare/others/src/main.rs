@@ -55,6 +55,8 @@ fn main() {
     let all = cases();
     let case = all.iter().find(|c| c.name == a[2]).expect("case");
     let n: Option<usize> = a.get(4).map(|n| n.parse().unwrap());
+    // The numbers as those crates take them that have no other values.
+    let numbers: [[f64; 4]; 2] = std::array::from_fn(|i| std::array::from_fn(|k| match case.values[i].get(k) { Some(I(v)) => *v as f64, Some(F(v)) => *v, _ => 0.0 }));
     let sq = |s: &str| case.text.replace("SQRT", s);
     match a[1].as_str() {
         "quickexpr" => {
@@ -62,12 +64,32 @@ fn main() {
             let text = sq("math::sqrt");
             let make = || Compiler::new().names(case.names).compile(black_box(&text)).unwrap();
             let e = make();
-            let v = |v: V| match v { I(i) => Value::Int(i), F(f) => Value::Float(f), S(s) => Value::from(s) };
-            go(&a[3], n, &mut || { black_box(make()); }, &mut |i| {
-                let vals = &case.values[i & 1];
-                let slots: [Value; 4] = std::array::from_fn(|k| vals.get(k).map_or(Value::Empty, |x| v(black_box(*x))));
-                match e.eval(&slots[..vals.len()]).unwrap() { Value::Float(f) => f, Value::Int(i) => i as f64, Value::Boolean(b) => b as u8 as f64, _ => f64::NAN }
-            });
+            let get = |v: Value| match v { Value::Float(f) => f, Value::Int(i) => i as f64, Value::Boolean(b) => b as u8 as f64, _ => f64::NAN };
+            let compile = &mut || { black_box(make()); };
+            // The values are made for each evaluation, as a program would that has them as its own types.
+            let float = |i: usize, k: usize| match case.values[i & 1][k] { F(f) => f, _ => 0.0 };
+            let floats: [[f64; 4]; 2] = std::array::from_fn(|i| std::array::from_fn(|k| if k < case.names.len() { float(i, k) } else { 0.0 }));
+            let int = |i: usize, k: usize| match case.values[i][k] { I(v) => v, _ => 0 };
+            let text = |i: usize, k: usize| match case.values[i][k] { S(v) => v, _ => "" };
+            match case.values[0][..] {
+                [F(_)] => go(&a[3], n, compile, &mut |i| { let v = black_box(&floats[i & 1]); get(e.eval(&[Value::Float(v[0])]).unwrap()) }),
+                [F(_), F(_)] => go(&a[3], n, compile, &mut |i| { let v = black_box(&floats[i & 1]); get(e.eval(&[Value::Float(v[0]), Value::Float(v[1])]).unwrap()) }),
+                [F(_), F(_), F(_), F(_)] => go(&a[3], n, compile, &mut |i| {
+                    let v = black_box(&floats[i & 1]);
+                    get(e.eval(&[Value::Float(v[0]), Value::Float(v[1]), Value::Float(v[2]), Value::Float(v[3])]).unwrap())
+                }),
+                [I(_)] => { let v = [int(0, 0), int(1, 0)]; go(&a[3], n, compile, &mut |i| get(e.eval(&[Value::Int(black_box(v[i & 1]))]).unwrap())) }
+                [I(_), I(_)] => {
+                    let v = [[int(0, 0), int(0, 1)], [int(1, 0), int(1, 1)]];
+                    go(&a[3], n, compile, &mut |i| { let v = black_box(&v[i & 1]); get(e.eval(&[Value::Int(v[0]), Value::Int(v[1])]).unwrap()) })
+                }
+                [I(_), S(_)] => {
+                    let v = [(int(0, 0), text(0, 1)), (int(1, 0), text(1, 1))];
+                    go(&a[3], n, compile, &mut |i| { let v = black_box(&v[i & 1]); get(e.eval(&[Value::Int(v.0), v.1.into()]).unwrap()) })
+                }
+                [S(_)] => { let v = [text(0, 0), text(1, 0)]; go(&a[3], n, compile, &mut |i| get(e.eval(&[black_box(v[i & 1]).into()]).unwrap())) }
+                _ => unreachable!(),
+            }
         }
         "evalexpr" => {
             use evalexpr::*;
@@ -86,7 +108,6 @@ fn main() {
             if !case.number { return println!("-"); }
             let text = sq("sqrt").replace("sqrt(x^2 + y^2)", "(x^2 + y^2)^0.5");
             let parser = fasteval::Parser::new();
-            let f = |v: V| match v { I(i) => i as f64, F(f) => f, _ => 0.0 };
             if a[1] == "fasteval" {
                 let mut slab = fasteval::Slab::new();
                 let c = parser.parse(&text, &mut slab.ps).unwrap().from(&slab.ps).compile(&slab.ps, &mut slab.cs);
@@ -94,8 +115,7 @@ fn main() {
                     let mut slab = fasteval::Slab::new();
                     black_box(parser.parse(black_box(&text), &mut slab.ps).unwrap().from(&slab.ps).compile(&slab.ps, &mut slab.cs));
                 }, &mut |i| {
-                    let vals = &case.values[i & 1];
-                    let slots: [f64; 4] = std::array::from_fn(|k| vals.get(k).map_or(0.0, |x| f(black_box(*x))));
+                    let slots = black_box(&numbers[i & 1]);
                     let mut ns = |name: &str, _: Vec<f64>| -> Option<f64> { case.names.iter().position(|n| *n == name).map(|i| slots[i]) };
                     (|| -> Result<f64, fasteval::Error> { Ok(fasteval::eval_compiled!(c, &slab, &mut ns)) })().unwrap()
                 });
@@ -109,7 +129,7 @@ fn main() {
                     for (k, name) in case.names.iter().enumerate() { unsafe { slab.ps.add_unsafe_var(name.to_string(), &*cells[k].as_ptr()) } }
                     black_box(parser.parse(black_box(&text), &mut slab.ps).unwrap().from(&slab.ps).compile(&slab.ps, &mut slab.cs));
                 }, &mut |i| {
-                    for (c, x) in cells.iter().zip(&case.values[i & 1]) { c.set(f(black_box(*x))); }
+                    for (c, x) in cells.iter().zip(&black_box(&numbers[i & 1])[..case.names.len()]) { c.set(*x); }
                     (|| -> Result<f64, fasteval::Error> { Ok(fasteval::eval_compiled!(c, &slab, &mut fasteval::EmptyNamespace)) })().unwrap()
                 });
             }
@@ -119,12 +139,11 @@ fn main() {
             let text = sq("sqrt");
             let make = || black_box(&text).parse::<meval::Expr>().unwrap();
             let e = make();
-            let f = |v: V| match v { I(i) => i as f64, F(f) => f, _ => 0.0 };
             // Its fastest: a context that is a list of pairs would hash, so bind.
             let bound: Run = match case.names {
-                [x] => { let g = e.bind(x).unwrap(); Box::new(move |i| g(f(black_box(case.values[i & 1][0])))) }
-                [x, y] => { let g = e.bind2(x, y).unwrap(); Box::new(move |i| g(f(black_box(case.values[i & 1][0])), f(black_box(case.values[i & 1][1])))) }
-                [x, y, z, w] => { let g = e.bind4(x, y, z, w).unwrap(); Box::new(move |i| { let v = &case.values[i & 1]; g(f(black_box(v[0])), f(black_box(v[1])), f(black_box(v[2])), f(black_box(v[3]))) }) }
+                [x] => { let g = e.bind(x).unwrap(); Box::new(move |i| g(black_box(&numbers[i & 1])[0])) }
+                [x, y] => { let g = e.bind2(x, y).unwrap(); Box::new(move |i| { let v = black_box(&numbers[i & 1]); g(v[0], v[1]) }) }
+                [x, y, z, w] => { let g = e.bind4(x, y, z, w).unwrap(); Box::new(move |i| { let v = black_box(&numbers[i & 1]); g(v[0], v[1], v[2], v[3]) }) }
                 _ => unreachable!(),
             };
             let mut bound = bound;
@@ -136,11 +155,8 @@ fn main() {
             let text = sq("sqrt");
             let make = || exmex::parse::<f64>(black_box(&text)).unwrap();
             let e = make();
-            let f = |v: V| match v { I(i) => i as f64, F(f) => f, _ => 0.0 };
             go(&a[3], n, &mut || { black_box(make()); }, &mut |i| {
-                let vals = &case.values[i & 1];
-                let slots: [f64; 4] = std::array::from_fn(|k| vals.get(k).map_or(0.0, |x| f(black_box(*x))));
-                e.eval(&slots[..vals.len()]).unwrap()
+                e.eval(&black_box(&numbers[i & 1])[..case.names.len()]).unwrap()
             });
         }
         "rhai" => {
