@@ -213,6 +213,7 @@ pub(crate) fn binary(operator: Binary, l: Cell, r: Cell) -> Option<Cell> {
         Binary::AndThen if l.tag == Tag::Boolean && l.bits == 0 => Some(l),
         Binary::OrElse if l.tag == Tag::Boolean && l.bits != 0 => Some(l),
         Binary::AndThen | Binary::OrElse => (l.tag == Tag::Boolean && r.tag == Tag::Boolean).then_some(r),
+        _ => crate::decimal::cells(operator, l, r),
     }
 }
 

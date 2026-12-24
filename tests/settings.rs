@@ -619,3 +619,127 @@ fn settings_do_not_change_plain_expressions() {
     }
     assert!(Expr::new("a[0]").is_ok());
 }
+
+#[test]
+fn join_values() {
+    let plain = Compiler::new().names(&["n", "text"]);
+    let joins = plain.join_values();
+    let slots = [Value::Int(7), "é".into()];
+    differ(
+        joins,
+        plain,
+        &slots,
+        &[
+            ("\"n-\" + 1", "String(\"n-1\")"),
+            ("1 + \"-n\"", "String(\"1-n\")"),
+            ("text + n", "String(\"é7\")"),
+            ("n + text + n + 1.5 + true", "String(\"7é71.5true\")"),
+            ("text + (1, \"a\") + ()", "String(\"é(1, \\\"a\\\")()\")"),
+            ("s = \"\"; s += n; s += 1; s", "String(\"71\")"),
+            ("(\"a\" + 1) = 2; a1", "Int(2)"),
+            ("len(\"\" + 1000)", "Int(4)"),
+        ],
+    );
+    agree(
+        joins,
+        plain,
+        &slots,
+        &[
+            ("1 + 2", "Int(3)"),
+            ("text + text", "String(\"éé\")"),
+            ("true + 1", "Expected a Value::Number or a Value::String, but got Boolean(true)."),
+            ("\"a\" - 1", "Expected a Value::Float or Value::Int, but got String(\"a\")."),
+        ],
+    );
+    // A variable keeps its type.
+    assert_eq!(answer(joins, "s = 1; s += \"a\"; s", &slots), "Expected a Value::Int, but got String(\"1a\").");
+    // What is joined counts.
+    let long = "x".repeat(600);
+    let limited = joins.max_built_bytes(1000).compile("text + n + text").unwrap();
+    assert_eq!(limited.eval(&[1.into(), long.as_str().into()]), Err(Error::TooLarge(1000)));
+    assert!(joins.strict().compile("\"a\" + 1").is_ok());
+    assert!(plain.strict().compile("\"a\" + 1").is_err());
+}
+
+#[test]
+fn characters() {
+    let plain = Compiler::new().names(&["text"]);
+    let characters = plain.characters();
+    let slots = ["naïve 日本".into()];
+    differ(
+        characters,
+        plain,
+        &slots,
+        &[
+            ("len(text)", "Int(8)"),
+            ("len \"é\"", "Int(1)"),
+            ("str::substring(text, 3)", "String(\"ve 日本\")"),
+            ("str::substring(text, 2, 3)", "String(\"ï\")"),
+            ("str::substring(text, 6, 8)", "String(\"日本\")"),
+            ("str::substring(text, 8)", "String(\"\")"),
+            ("str::substring(text + \"!\", 7)", "String(\"本!\")"),
+            ("str::substring(\"é\", 0, 1)", "String(\"é\")"),
+            ("a = (text, 7, 8); str::substring a", "String(\"本\")"),
+        ],
+    );
+    let outside = "Tried to access a tuple or string at an invalid index";
+    agree(
+        characters,
+        plain,
+        &slots,
+        &[
+            ("len(\"abc\")", "Int(3)"),
+            ("len((1, 2))", "Int(2)"),
+            ("str::substring(\"abc\", 1, 2)", "String(\"b\")"),
+            ("str::substring(\"abc\", 3)", "String(\"\")"),
+            ("str::substring(\"abc\", 4)", outside),
+            ("str::substring(\"abc\", 1, 4)", outside),
+            ("str::substring(\"abc\", 2, 1)", outside),
+            ("str::substring(\"abc\", -1)", outside),
+            ("len(1)", "Expected one of [String, Tuple], but got Int(1)."),
+            ("str::substring(1, 2)", "Expected a Value::String, but got Int(1)."),
+        ],
+    );
+}
+
+#[test]
+fn rust_numbers() {
+    let plain = Compiler::new();
+    let rust = plain.rust_numbers();
+    differ(
+        rust,
+        plain,
+        &[],
+        &[
+            ("1_000", "Int(1000)"),
+            ("1_000.5", "Float(1000.5)"),
+            ("1_0e1_0", "Float(100000000000.0)"),
+            ("1_0e-1_0", "Float(1e-9)"),
+            ("0b1010", "Int(10)"),
+            ("0b1111_0000", "Int(240)"),
+            ("0o17", "Int(15)"),
+            ("0xff_ff", "Int(65535)"),
+            ("-1_0", "Int(-10)"),
+            ("99_999_999_999_999_999_999", "Float(1e20)"),
+            ("1_000/**/_000", "Int(1000000)"),
+        ],
+    );
+    agree(
+        rust,
+        plain,
+        &[],
+        &[
+            ("0xff", "Int(255)"),
+            ("1e3", "Float(1000.0)"),
+            ("1e-3", "Float(0.001)"),
+            ("0b12", "Variable identifier is not bound to anything by context: \"0b12\"."),
+            ("0b", "Variable identifier is not bound to anything by context: \"0b\"."),
+            ("0o8", "Variable identifier is not bound to anything by context: \"0o8\"."),
+            ("_1", "Variable identifier is not bound to anything by context: \"_1\"."),
+        ],
+    );
+    // They are no names then.
+    assert!(rust.compile("1_000 + 0b1").unwrap().identifiers().is_empty());
+    assert_eq!(plain.compile("1_000 + 0b1").unwrap().identifiers().len(), 2);
+    assert_eq!(rust.strict().compile("1_000").unwrap().eval(&[]), Ok(1000.into()));
+}

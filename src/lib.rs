@@ -111,6 +111,7 @@ mod cell;
 mod compile;
 mod compiler;
 mod convert;
+mod decimal;
 mod error;
 mod floats;
 mod frame;

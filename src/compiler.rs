@@ -28,6 +28,10 @@ pub enum Part<'p> {
 /// | [`float_division`](Self::float_division) | `1 / 4` is `0.25` |
 /// | [`short_circuit`](Self::short_circuit) | `&&`, `\|\|` and `if` evaluate only what they need |
 /// | [`square_brackets`](Self::square_brackets) | `list[0]`, and lists written `[1, 2]` |
+/// | [`decimal`](Self::decimal) | `0.1 + 0.2` is `0.3` |
+/// | [`join_values`](Self::join_values) | `"n-" + 1` is `"n-1"` |
+/// | [`characters`](Self::characters) | `len` and `str::substring` count characters |
+/// | [`rust_numbers`](Self::rust_numbers) | `1_000`, `0b101` and `0o17` |
 /// | [`untyped_variables`](Self::untyped_variables) | a variable can change its type |
 /// | [`strict`](Self::strict) | an expression that cannot work is an error when it is compiled |
 /// | [`late_names`](Self::late_names) | names a strict compiler lets pass, for a [`Source`](crate::Source) |
@@ -45,6 +49,10 @@ pub struct Compiler<'n> {
     pub(crate) float_division: bool,
     pub(crate) short_circuit: bool,
     pub(crate) square_brackets: bool,
+    pub(crate) decimal: bool,
+    pub(crate) join_values: bool,
+    pub(crate) characters: bool,
+    pub(crate) rust_numbers: bool,
     pub(crate) untyped_variables: bool,
     pub(crate) strict: bool,
     pub(crate) locate_errors: bool,
@@ -85,6 +93,10 @@ impl<'n> Compiler<'n> {
             float_division: false,
             short_circuit: false,
             square_brackets: false,
+            decimal: false,
+            join_values: false,
+            characters: false,
+            rust_numbers: false,
             untyped_variables: false,
             strict: false,
             locate_errors: false,
@@ -240,6 +252,70 @@ impl<'n> Compiler<'n> {
     /// ```
     pub const fn square_brackets(self) -> Self {
         Self { square_brackets: true, ..self }
+    }
+
+    /// Calculate with floats as with decimal numbers: `0.1 + 0.2` is `0.3`, and `1.005 * 100` is `100.5`.
+    ///
+    /// `+`, `-`, `*`, `/`, `%`, and `^` with an integer, take each operand as the decimal number it was written as,
+    /// and give the float nearest to the exact result. That is so for numbers of up to 15 digits, of them up to 22
+    /// after the point; others are calculated with as they are without this. A result with more digits is rounded, as
+    /// `1.0 / 3` is.
+    ///
+    /// Integers stay what they are. For prices, [`float_division`](Self::float_division) usually goes with it.
+    ///
+    /// ```
+    /// use quickexpr::{Compiler, Expr, Value};
+    ///
+    /// assert_eq!(Expr::new("0.1 + 0.2")?.eval(&[])?, Value::Float(0.30000000000000004));
+    /// let compiler = Compiler::new().decimal().names(&["price", "rate"]);
+    /// let tax = compiler.compile("round(price * rate * 100) / 100")?;
+    /// // Without the setting this is 1.0, as `1.005 * 100` is a little less than 100.5.
+    /// assert_eq!(tax.eval(&[Value::Float(10.05), Value::Float(0.1)])?, Value::Float(1.01));
+    /// # Ok::<(), quickexpr::Error>(())
+    /// ```
+    pub const fn decimal(self) -> Self {
+        Self { decimal: true, ..self }
+    }
+
+    /// Let `+` join a string with a value of any other type, written as `str::from` writes it.
+    ///
+    /// ```
+    /// use quickexpr::{Compiler, Expr};
+    ///
+    /// assert!(Expr::new("\"order \" + 7")?.eval(&[]).is_err());
+    /// assert_eq!(Compiler::new().join_values().compile("\"order \" + 7")?.eval(&[])?, "order 7".into());
+    /// # Ok::<(), quickexpr::Error>(())
+    /// ```
+    pub const fn join_values(self) -> Self {
+        Self { join_values: true, ..self }
+    }
+
+    /// Let `len` and `str::substring` count the characters of a string, not its bytes. A character is a [`char`].
+    ///
+    /// ```
+    /// use quickexpr::{Compiler, Expr};
+    ///
+    /// let text = "len(\"naïve\")";
+    /// assert_eq!(Expr::new(text)?.eval(&[])?, 6.into());
+    /// assert_eq!(Compiler::new().characters().compile(text)?.eval(&[])?, 5.into());
+    /// # Ok::<(), quickexpr::Error>(())
+    /// ```
+    pub const fn characters(self) -> Self {
+        Self { characters: true, ..self }
+    }
+
+    /// Read numbers as Rust writes them: `_` between digits, and integers in base two and eight, as well as
+    /// sixteen: `1_000`, `0b101`, `0o17`, `0xff_ff`. Without this those are names.
+    ///
+    /// ```
+    /// use quickexpr::Compiler;
+    ///
+    /// let flags = Compiler::new().rust_numbers().names(&["flags"]).compile("bitand(flags, 0b0110_0000) != 0")?;
+    /// assert!(flags.eval_bool(&[0x40.into()])?);
+    /// # Ok::<(), quickexpr::Error>(())
+    /// ```
+    pub const fn rust_numbers(self) -> Self {
+        Self { rust_numbers: true, ..self }
     }
 
     /// Let an assignment give a variable a value of another type than it has.

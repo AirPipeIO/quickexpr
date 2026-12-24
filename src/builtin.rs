@@ -28,6 +28,9 @@ pub(crate) enum Kind {
     Trim,
     Text,
     Substring,
+    /// The two that count bytes, in characters: see [`Compiler::characters`](crate::Compiler::characters).
+    LenOfCharacters,
+    SubstringOfCharacters,
     #[cfg(feature = "regex")]
     RegexMatches,
     #[cfg(feature = "regex")]
@@ -97,9 +100,6 @@ builtins! {
     TypeOf "typeof" TypeOf,
     Min "min" Min,
     Max "max" Max,
-    // No expression can write these names: the compiler puts the functions in the place of the two above.
-    IntegerMin "min of integers" IntegerMin,
-    IntegerMax "max of integers" IntegerMax,
     If "if" If,
     Contains "contains" Contains,
     ContainsAny "contains_any" ContainsAny,
@@ -109,6 +109,11 @@ builtins! {
     Trim "str::trim" Trim,
     Text "str::from" Text,
     Substring "str::substring" Substring,
+    // No expression can write these names: settings put the functions in the place of others.
+    IntegerMin "min of integers" IntegerMin,
+    IntegerMax "max of integers" IntegerMax,
+    LenOfCharacters "len of characters" LenOfCharacters,
+    SubstringOfCharacters "substring of characters" SubstringOfCharacters,
     #[cfg(feature = "regex")] RegexMatches "str::regex_matches" RegexMatches,
     #[cfg(feature = "regex")] RegexReplace "str::regex_replace" RegexReplace,
     #[cfg(feature = "rand")] Random "random" Random,
@@ -130,7 +135,8 @@ impl Builtin {
     /// Whether it takes two values, so that a call with two needs no list of them.
     pub(crate) fn takes_two(self) -> bool {
         match self.kind() {
-            Kind::Floats(_) | Kind::Ints(_) | Kind::Contains | Kind::ContainsAny | Kind::Substring => true,
+            Kind::Floats(_) | Kind::Ints(_) | Kind::Contains | Kind::ContainsAny => true,
+            Kind::Substring | Kind::SubstringOfCharacters => true,
             Kind::Min | Kind::Max | Kind::IntegerMin | Kind::IntegerMax => true,
             #[cfg(feature = "regex")]
             Kind::RegexMatches => true,

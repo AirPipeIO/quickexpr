@@ -299,7 +299,7 @@ impl<'a, 'h> Frame<'a, 'h> {
                 Value::Empty
             }
             Code::Fail => return Err(extra().failures[step.b as usize].clone()),
-            // What is left is two strings that are added.
+            // What is left is a string and what is added to it, or it to that.
             _ => self.concat(a, b)?,
         };
         Ok(self.put(step.to, value))
@@ -365,10 +365,10 @@ impl<'a, 'h> Frame<'a, 'h> {
         Ok(member.borrowed())
     }
 
-    /// One text after the other. Both are strings.
+    /// One text after the other.
     fn concat(&mut self, left: Cell, right: Cell) -> Result<Value<'a>, Error> {
         let mut spare = spare();
-        let added = self.values().get(right, &mut spare).as_str()?.len();
+        let added = text_size(self.values().get(right, &mut spare));
         // Text that this evaluation made, and that no variable has, grows in place.
         let is_made = left.tag == Tag::Kept && !self.is_variable(left);
         let mut text = match self.values().get(left, &mut spare) {
@@ -380,14 +380,14 @@ impl<'a, 'h> Frame<'a, 'h> {
                 }
             }
             text => {
-                let size = text.as_str()?.len().saturating_add(added);
+                let size = text_size(text).saturating_add(added);
                 self.charge(size)?;
                 let mut text = String::with_capacity(size);
-                text.push_str(self.values().get(left, &mut spare).as_str()?);
+                push_text(&mut text, self.values().get(left, &mut spare));
                 text
             }
         };
-        text.push_str(self.values().get(right, &mut spare).as_str()?);
+        push_text(&mut text, self.values().get(right, &mut spare));
         Ok(text.into())
     }
 
@@ -411,21 +411,12 @@ impl<'a, 'h> Frame<'a, 'h> {
         let mut spare = spare();
         let mut size = 0usize;
         for operand in many {
-            size = size.saturating_add(match self.values().get(registers.get(*operand), &mut spare) {
-                Value::String(s) => s.len(),
-                other => other.clone_size(),
-            });
+            size = size.saturating_add(text_size(self.values().get(registers.get(*operand), &mut spare)));
         }
         self.charge(size)?;
         let mut text = String::with_capacity(size);
         for operand in many {
-            match self.values().get(registers.get(*operand), &mut spare) {
-                Value::String(s) => text.push_str(s),
-                other => {
-                    use std::fmt::Write;
-                    let _ = write!(text, "{other}");
-                }
-            }
+            push_text(&mut text, self.values().get(registers.get(*operand), &mut spare));
         }
         Ok(text.into())
     }
@@ -537,13 +528,14 @@ impl<'a, 'h> Frame<'a, 'h> {
                 let chosen = if registers.get(*test).bits != 0 { yes } else { no };
                 self.take(registers.get(*chosen))
             }
-            (Kind::Substring, [text, range @ ..]) if matches!(range.len(), 1 | 2) => {
+            (function @ (Kind::Substring | Kind::SubstringOfCharacters), [text, range @ ..]) if matches!(range.len(), 1 | 2) => {
                 let (mut first, mut second, mut third) = (spare(), spare(), spare());
                 let values = self.values();
                 let end = range.get(1).map(|end| values.get(registers.get(*end), &mut third));
                 let text = registers.get(*text);
                 let start = registers.get(range[0]);
-                let range = substring(values.get(text, &mut first), values.get(start, &mut second), end)?;
+                let characters = matches!(function, Kind::SubstringOfCharacters);
+                let range = substring(values.get(text, &mut first), values.get(start, &mut second), end, characters)?;
                 slice(self.take(text)?.into_text(), range)
             }
             #[cfg(feature = "regex")]
@@ -621,7 +613,8 @@ impl<'a, 'h> Frame<'a, 'h> {
                 let [list, values] = v.as_array()?;
                 contains_any(list, values)?.into()
             }
-            Kind::Len => match v {
+            Kind::Len | Kind::LenOfCharacters => match v {
+                Value::String(s) if matches!(function, Kind::LenOfCharacters) => Value::Int(s.chars().count() as i64),
                 Value::String(s) => Value::Int(s.len() as i64),
                 Value::Tuple(t) => Value::Int(t.len() as i64),
                 v => return Err(Error::expected(Expected::StringOrTuple, v)),
@@ -648,14 +641,14 @@ impl<'a, 'h> Frame<'a, 'h> {
                 self.charge(argument.clone_size())?;
                 Value::String(argument.into_text())
             }
-            Kind::Substring => {
+            Kind::Substring | Kind::SubstringOfCharacters => {
                 let (list, takes) = (v.as_tuple()?, Expected::TupleOf { min: 2, max: 3 });
                 let (text, start, end) = match list {
                     [text, start] => (text, start, None),
                     [text, start, end] => (text, start, Some(end)),
                     _ => return Err(Error::expected(takes, v)),
                 };
-                let range = substring(text, start, end)?;
+                let range = substring(text, start, end, matches!(function, Kind::SubstringOfCharacters))?;
                 self.charge(text.clone_size())?;
                 slice(text.clone().into_text(), range)?
             }
@@ -714,5 +707,22 @@ impl<'a, 'h> Frame<'a, 'h> {
         self.stored = self.stored.saturating_add(size);
         self.host.set(name, value.into_owned())?;
         self.host_value(name)?.ok_or_else(|| Error::UnknownVariable(name.into()))
+    }
+}
+
+/// About as many bytes as the text of a value has, and exactly as many as a string has.
+fn text_size(value: &Value<'_>) -> usize {
+    match value {
+        Value::String(text) => text.len(),
+        other => other.clone_size(),
+    }
+}
+
+/// Add the text of a value.
+fn push_text(text: &mut String, value: &Value<'_>) {
+    use std::fmt::Write;
+    match value {
+        Value::String(more) => text.push_str(more),
+        other => drop(write!(text, "{other}")),
     }
 }
