@@ -107,8 +107,8 @@ fn values_are_right() {
 fn lists_in_lists_end() {
     let lists = |n: usize| "(1, ".repeat(n) + "1" + &")".repeat(n);
     on_small_stack(|| {
-        assert!(COMPILER.compile(&lists(9_999)).unwrap().eval(&[]).is_ok());
-        assert_eq!(COMPILER.compile(&lists(10_001)).unwrap().eval(&[]), Err(Error::TooNested(10_000)));
+        assert!(COMPILER.compile(&lists(1_999)).unwrap().eval(&[]).is_ok());
+        assert_eq!(COMPILER.compile(&lists(2_001)).unwrap().eval(&[]), Err(Error::TooNested(2_000)));
         let mut variables = Variables::from([("a", vec![1])]);
         let deeper = COMPILER.max_nesting(300).compile("a = (a, 1)").unwrap();
         let error = (0..400).find_map(|_| deeper.eval_mut(&mut variables).err());

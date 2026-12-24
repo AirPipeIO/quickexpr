@@ -117,7 +117,7 @@ impl<'n> Compiler<'n> {
 
     /// The settings that give the answers of evalexpr 11, also where the defaults differ on purpose: `min` and
     /// `max` as in [`integer_min_max`](Self::integer_min_max), and hardly any limits. Text of any length compiles,
-    /// an evaluation may hold 1 GiB of strings and lists at one time, and 10,000 lists inside each other.
+    /// an evaluation may hold 1 GiB of strings and lists at one time, and 2,000 lists inside each other.
     ///
     /// For expressions from strangers use [`new`](Self::new), or lower the limits.
     ///
@@ -136,7 +136,7 @@ impl<'n> Compiler<'n> {
             .max_code_len(usize::MAX)
             .max_built_bytes(usize::MAX)
             .max_held_bytes(1 << 30)
-            .max_nesting(10_000)
+            .max_nesting(2_000)
     }
 
     /// Names the expression may read: the first is slot 0, and so on. A name can have dots in it.
@@ -496,7 +496,8 @@ impl<'n> Compiler<'n> {
     /// [`MAX_NESTING`](crate::MAX_NESTING). More than `u32::MAX` is that.
     ///
     /// An evaluation takes no stack for them, but Rust does when it drops such a [`Value`](crate::Value): 50
-    /// to 70 bytes for each list inside another in a release build, and 200 in a debug build.
+    /// to 75 bytes for each list inside another in a release build, and 200 to 350 in a debug build. The main
+    /// thread of a program has 1 MiB on Windows, and 8 MiB on Linux.
     pub const fn max_nesting(self, max_nesting: usize) -> Self {
         Self { max_nesting, ..self }
     }

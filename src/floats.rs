@@ -282,7 +282,7 @@ impl Floats {
         if !types[program.result() as usize].is_number() {
             return None;
         }
-        let few = (start.len() <= FEW).then(|| std::array::from_fn(|at| start.as_slice().get(at).copied().unwrap_or(0.0)));
+        let few = (start.len() <= FEW).then(|| std::array::from_fn(|at| <[f64]>::get(&start, at).copied().unwrap_or(0.0)));
         Some(Self { steps: steps.into(), start: start.into(), few, inputs: inputs.into(), end: program.result() })
     }
 
@@ -411,7 +411,7 @@ impl<const N: usize> Registers for Bank<N> {
 impl Registers for Vec<f64> {
     fn get(&self, at: u32) -> f64 {
         // A jump has the number of a step where others have a register.
-        self.as_slice().get(at as usize).copied().unwrap_or(0.0)
+        <[f64]>::get(self, at as usize).copied().unwrap_or(0.0)
     }
     fn set(&mut self, at: u32, value: f64) {
         self[at as usize] = value;
