@@ -8,7 +8,7 @@ use crate::builtin::Kind;
 use crate::cell::{self, Cell, Few, Registers, Tag, View};
 use crate::error::{Error, Expected};
 use crate::frame::{Frame, Host, Nobody};
-use crate::ops::{compare, contains, contains_any, refused, Extreme};
+use crate::ops::{case_is, compare, contains, contains_any, refused, Extreme};
 use crate::program::{Code, Constants, Input, Program, Step};
 use crate::token::Binary;
 use crate::tree::Unary;
@@ -204,6 +204,8 @@ impl Program {
                     continue;
                 },
                 Code::Contains => self.contains(slots, kept, a, b),
+                Code::CaseIs => self.case_is(slots, kept, step, a, b),
+                Code::CaseIsNot => self.case_is(slots, kept, step, a, b).map(|is| Cell::boolean(is.bits == 0)),
                 Code::Slot => Some(self.slot(slots, step.b)),
                 Code::Constant => Some(self.constant(step.b)),
             });
@@ -236,6 +238,15 @@ impl Program {
             }
             _ => None,
         }
+    }
+
+    /// Whether a string in the other case is another one. `None` for other values.
+    #[inline(never)]
+    fn case_is<'a>(&self, slots: &[Value<'a>], kept: Option<&Kept<'a>>, step: &Step, a: Cell, b: Cell) -> Option<Cell> {
+        let values = Values { slots, texts: &self.texts, kept };
+        let (first, second) = (&mut spare(), &mut spare());
+        let (Value::String(text), Value::String(other)) = (values.get(a, first), values.get(b, second)) else { return None };
+        Some(Cell::boolean(case_is(step.function, text, other)))
     }
 
     pub(crate) fn slot(&self, slots: &[Value<'_>], slot: u32) -> Cell {
@@ -301,6 +312,11 @@ pub(crate) fn easy(program: &Program, step: Step, a: Cell, b: Cell, values: Valu
         #[cfg(feature = "regex")]
         Code::Matches => Cell::boolean(program.extra().patterns[step.b as usize].is_match(values.get(a, first).as_str()?)),
         Code::Contains => Cell::boolean(contains(values.get(a, first), values.get(b, second))?),
+        Code::CaseIs | Code::CaseIsNot => {
+            let text = values.get(a, first).as_str()?;
+            let is = matches!(values.get(b, second), Value::String(other) if case_is(step.function, text, other));
+            Cell::boolean(is == (step.code == Code::CaseIs))
+        }
         Code::CallTwo => {
             let (l, r) = (values.get(a, first), values.get(b, second));
             match step.function.kind() {

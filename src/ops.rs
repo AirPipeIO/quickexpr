@@ -1,6 +1,6 @@
 //! The operators and functions as far as they are about values and nothing else.
 
-use crate::builtin::Kind;
+use crate::builtin::{Builtin, Kind};
 use crate::cell::{Cell, Tag};
 use crate::error::{Error, Expected};
 use crate::token::Binary;
@@ -177,4 +177,14 @@ pub(crate) fn slice<'a>(text: Cow<'a, str>, range: std::ops::Range<usize>) -> Re
         Cow::Owned(text) => text.get(range).map(|part| part.to_string().into()),
     }
     .ok_or(Error::OutOfBounds)
+}
+
+/// Whether a text in lower case, or in upper case, is another text.
+pub(crate) fn case_is(function: Builtin, text: &str, other: &str) -> bool {
+    let lower = function == Builtin::Lowercase;
+    if text.is_ascii() {
+        let change = |c: &u8| if lower { c.to_ascii_lowercase() } else { c.to_ascii_uppercase() };
+        return text.len() == other.len() && text.bytes().map(|c| change(&c)).eq(other.bytes());
+    }
+    other == if lower { text.to_lowercase() } else { text.to_uppercase() }
 }

@@ -47,6 +47,10 @@ pub(crate) enum Code {
     CallMany,
     /// Whether the list `a` has the member `b`.
     Contains,
+    /// Whether what the function makes of `a`, which is the same in lower or in upper case, is `b`. It is not
+    /// made for that.
+    CaseIs,
+    CaseIsNot,
     /// Whether the regular expression that was compiled with the expression as number `b` matches `a`.
     #[cfg_attr(not(feature = "regex"), allow(dead_code))]
     Matches,
