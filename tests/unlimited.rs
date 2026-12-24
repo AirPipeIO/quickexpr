@@ -161,8 +161,9 @@ fn deep_lists_stay_as_they_are() {
             assert_eq!(value.clone().into_owned(), value, "{depth}");
         }
     }
+    // Not as deep as a value may be: `clone` and `==` take more of the stack than dropping it does.
     let mut deep = Value::Int(1);
-    for level in 0..5000 {
+    for level in 0..1000 {
         deep = Value::Tuple(vec![Value::Int(level), deep]);
     }
     assert_eq!(deep.clone().into_owned(), deep);

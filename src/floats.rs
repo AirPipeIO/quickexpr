@@ -124,15 +124,16 @@ pub(crate) struct Floats {
 impl Floats {
     /// The steps of a program for slots that are all floats.
     pub(crate) fn new(program: &Program) -> Option<Self> {
-        let mut inputs = program.inputs.to_vec();
-        let mut types = vec![Unset; program.registers];
-        let mut start = vec![0.0; program.registers];
-        for input in &program.inputs {
+        let (inputs, constants) = program.loads();
+        let mut inputs = inputs.collect::<Vec<_>>();
+        let mut types = vec![Unset; program.registers as usize];
+        let mut start = vec![0.0; program.registers as usize];
+        for input in &inputs {
             types[input.to as usize] = Float;
         }
-        for (to, cell) in program.loaded() {
+        for (to, cell) in constants {
             if let Some(constant) = constant(cell) {
-                (start[to], types[to]) = constant;
+                (start[to as usize], types[to as usize]) = constant;
             }
         }
         let mut steps = Vec::with_capacity(program.steps.len());
@@ -261,7 +262,7 @@ impl Floats {
             };
             // A variable keeps its type, which has to be certain.
             let keeps = types[to] == Unset || types[to] == of && matches!(of, Float | Int | Boolean);
-            if step.code == Code::Assign && !program.setup.untyped && !keeps {
+            if step.code == Code::Assign && !program.setup().untyped && !keeps {
                 return None;
             }
             steps.push(add(work, a, b));
@@ -278,11 +279,11 @@ impl Floats {
                 step.b = places[step.b as usize];
             }
         }
-        if !types[program.end as usize].is_number() {
+        if !types[program.result() as usize].is_number() {
             return None;
         }
         let few = (start.len() <= FEW).then(|| std::array::from_fn(|at| start.as_slice().get(at).copied().unwrap_or(0.0)));
-        Some(Self { steps: steps.into(), start: start.into(), few, inputs: inputs.into(), end: program.end })
+        Some(Self { steps: steps.into(), start: start.into(), few, inputs: inputs.into(), end: program.result() })
     }
 
     /// Evaluate. There is a float for each slot that the expression reads.

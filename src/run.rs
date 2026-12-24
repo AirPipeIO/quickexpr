@@ -8,10 +8,9 @@ use crate::builtin::Kind;
 use crate::cell::{self, Cell, Few, Registers, Tag, View};
 use crate::decimal;
 use crate::error::{Error, Expected};
-use crate::floats::Floats;
 use crate::frame::{Frame, Host, Nobody};
 use crate::ops::{case_is, compare, contains, contains_any, refused, Extreme};
-use crate::program::{Code, Constants, Input, Program, Step};
+use crate::program::{Code, Input, Program, Step};
 use crate::token::Binary;
 use crate::tree::Unary;
 use crate::value::Value;
@@ -61,33 +60,45 @@ macro_rules! numbers {
     };
 }
 
-/// Programs that need no more registers than this keep them on the stack.
+/// Programs that need no more registers than these keep them on the stack. The fewer there are, the sooner it starts.
+const FEW: usize = 16;
 const SOME: usize = 64;
+const MANY: usize = 1024;
 
 impl Program {
     /// Evaluate with nothing but the slots.
     #[inline]
     pub(crate) fn run<'a>(&'a self, slots: &'a [Value<'a>]) -> Result<Value<'a>, Error> {
-        let Constants::Few(registers) = &self.constants else { return self.run_large(slots) };
-        if slots.len() < self.needs {
-            return Err(self.missing(slots.len()));
+        if self.registers as usize > FEW {
+            return self.run_large(slots);
         }
-        let mut registers = registers.clone();
+        self.check(slots.len())?;
+        self.run_in(slots, Few::<FEW>::new())
+    }
+
+    #[inline(never)]
+    fn run_large<'a>(&'a self, slots: &'a [Value<'a>]) -> Result<Value<'a>, Error> {
+        if self.registers as usize > SOME {
+            return self.run_with(slots, &mut Nobody);
+        }
+        self.check(slots.len())?;
+        self.run_in(slots, Few::<SOME>::new())
+    }
+
+    #[inline(always)]
+    fn run_in<'a, const N: usize>(&'a self, slots: &'a [Value<'a>], mut registers: Few<N>) -> Result<Value<'a>, Error> {
         self.start(slots, &mut registers);
         let stop = self.steps(0, slots, None, &mut registers);
         self.end(slots, stop, registers.view())
     }
 
-    #[inline(never)]
-    fn run_large<'a>(&'a self, slots: &'a [Value<'a>]) -> Result<Value<'a>, Error> {
-        if slots.len() < self.needs || self.registers > SOME {
-            return self.run_with(slots, &mut Nobody);
+    /// Whether there are as many slots as the expression needs.
+    #[inline(always)]
+    fn check(&self, given: usize) -> Result<(), Error> {
+        match given < self.needs as usize {
+            true => Err(self.missing(given)),
+            false => Ok(()),
         }
-        let mut registers = Few::<SOME>::new();
-        self.start(slots, &mut registers);
-        self.start_constants(&mut registers.view());
-        let stop = self.steps(0, slots, None, &mut registers);
-        self.end(slots, stop, registers.view())
     }
 
     /// The value that an evaluation ended with. Most end with the first round of steps.
@@ -110,22 +121,20 @@ impl Program {
     /// Evaluate with slots that are all floats, to a number.
     #[inline]
     pub(crate) fn run_floats(&self, slots: &[f64]) -> Result<f64, Error> {
-        match self.floats.get_or_init(|| Floats::new(self).map(Box::new)) {
-            Some(floats) if slots.len() >= self.needs => Ok(floats.run(slots)),
+        match self.floats() {
+            Some(floats) if slots.len() >= self.needs as usize => Ok(floats.run(slots)),
             _ => self.run_floats_as_values(slots),
         }
     }
 
     /// Evaluate with a column of floats for each slot, to a number for each row.
     pub(crate) fn run_columns(&self, columns: &[&[f64]], results: &mut [f64]) -> Result<(), Error> {
-        if columns.len() < self.needs {
-            return Err(self.missing(columns.len()));
-        }
+        self.check(columns.len())?;
         let short = self.reads().find(|slot| columns[*slot].len() != results.len());
         if let Some(slot) = short {
             return Err(Error::ColumnLength { slot, expected: results.len(), actual: columns[slot].len() });
         }
-        if let Some(floats) = self.floats.get_or_init(|| Floats::new(self).map(Box::new)) {
+        if let Some(floats) = self.floats() {
             if floats.is_even() {
                 floats.columns(columns, results);
                 return Ok(());
@@ -150,33 +159,39 @@ impl Program {
 
     /// Evaluate with a host.
     pub(crate) fn run_with<'a>(&'a self, slots: &'a [Value<'a>], host: &mut dyn Host<'a>) -> Result<Value<'a>, Error> {
-        if slots.len() < self.needs {
-            return Err(self.missing(slots.len()));
+        self.check(slots.len())?;
+        match self.registers as usize {
+            ..=FEW => self.run_host(slots, Few::<FEW>::new(), host),
+            n if n <= SOME => self.run_view(slots, Few::<SOME>::new().view(), host),
+            n if n <= MANY => self.run_many(slots, host),
+            n => self.run_view(slots, View { tags: &mut vec![Tag::Unset; n], bits: &mut vec![0; n] }, host),
         }
-        if let Constants::Few(registers) = &self.constants {
-            return self.run_host(slots, registers.clone(), host);
-        }
-        let mut registers = Few::<SOME>::new();
-        let (mut tags, mut bits);
-        let mut registers = match self.registers <= SOME {
-            true => registers.view(),
-            false => {
-                (tags, bits) = (vec![Tag::Unset; self.registers], vec![0; self.registers]);
-                View { tags: &mut tags, bits: &mut bits }
-            }
-        };
-        self.start_constants(&mut registers);
+    }
+
+    /// Apart from the others, so that those do not have a stack for so many.
+    #[inline(never)]
+    fn run_many<'a>(&'a self, slots: &'a [Value<'a>], host: &mut dyn Host<'a>) -> Result<Value<'a>, Error> {
+        self.run_view(slots, Few::<MANY>::new().view(), host)
+    }
+
+    #[inline(never)]
+    fn run_view<'a>(&'a self, slots: &'a [Value<'a>], registers: View<'_>, host: &mut dyn Host<'a>) -> Result<Value<'a>, Error> {
         self.run_host(slots, registers, host)
     }
 
     #[inline(always)]
     fn run_host<'a>(&'a self, slots: &'a [Value<'a>], mut registers: impl Registers, host: &mut dyn Host<'a>) -> Result<Value<'a>, Error> {
+        // Those that start from a slot get its value then.
+        for variable in 0..self.named() as u32 {
+            registers.set(variable, Cell::ASK);
+        }
         self.start(slots, &mut registers);
-        let mut frame = Frame::new(self, slots, host);
+        let mut frame = Frame::new_here(self, slots, host);
         let first = frame.ask(&mut registers.view());
         let stop = self.steps(first, slots, Some(&frame.kept), &mut registers);
         if let Ok(end) = stop {
             if let (Some(value), true) = (end.scalar(), frame.is_done()) {
+                frame.finish();
                 return Ok(value);
             }
         }
@@ -209,33 +224,21 @@ impl Program {
         result.map_err(|error| self.locate(at, error))
     }
 
-    /// An error of the step at this place, with its place if it is to have one.
-    #[cold]
-    fn locate(&self, at: usize, error: Error) -> Error {
-        match self.extra.as_ref().and_then(|extra| extra.spans.get(at)) {
-            Some(span) => span.locate(error),
-            None => error,
-        }
-    }
-
     /// The first slot that is read and not there.
     #[cold]
     fn missing(&self, given: usize) -> Error {
         Error::MissingSlot(self.reads().find(|slot| *slot >= given).unwrap_or(given))
     }
 
-    /// Fill the registers of the slots.
+    /// Fill the registers of the slots and the constants.
     #[inline(always)]
-    fn start(&self, slots: &[Value<'_>], registers: &mut impl Registers) {
-        for &Input { slot, to } in &self.inputs {
+    pub(crate) fn start(&self, slots: &[Value<'_>], registers: &mut impl Registers) {
+        let (inputs, constants) = self.loads();
+        for Input { slot, to } in inputs {
             registers.set(to, Cell::of(&slots[slot as usize], Tag::Slot, slot as usize));
         }
-    }
-
-    /// Fill the registers of the constants.
-    pub(crate) fn start_constants(&self, registers: &mut View<'_>) {
-        for (at, cell) in self.loaded() {
-            registers.set(at as u32, cell);
+        for (to, constant) in constants {
+            registers.set(to, constant);
         }
     }
 
@@ -284,7 +287,7 @@ impl Program {
             };
             registers.set(step.to, cell);
         }
-        Ok(registers.get(self.end))
+        Ok(registers.get(self.result()))
     }
 
     /// Whether two strings or lists are the same.
@@ -321,13 +324,6 @@ impl Program {
 
     pub(crate) fn slot(&self, slots: &[Value<'_>], slot: u32) -> Cell {
         Cell::of(&slots[slot as usize], Tag::Slot, slot as usize)
-    }
-
-    pub(crate) fn constant(&self, at: u32) -> Cell {
-        match &self.constants {
-            Constants::Many(all, _) => all[at as usize],
-            Constants::Few(_) => Cell::EMPTY,
-        }
     }
 
     /// Do a step that is not only about numbers, unless it makes something. One that fails is done again by
@@ -368,7 +364,7 @@ pub(crate) fn easy(
             (Binary::Eq, ..) => Ok(Some(Cell::boolean(values.same(a, b)))),
             (Binary::Ne, ..) => Ok(Some(Cell::boolean(!values.same(a, b)))),
             (Binary::Add, Value::String(_), Value::String(_)) => Ok(None),
-            (Binary::Add, Value::String(_), _) | (Binary::Add, _, Value::String(_)) if program.setup.joins => Ok(None),
+            (Binary::Add, Value::String(_), _) | (Binary::Add, _, Value::String(_)) if program.setup().joins => Ok(None),
             _ => compare(operator, l, r).map(|yes| Some(Cell::boolean(yes))).ok_or_else(|| refused(operator, l, r)),
         };
     }
@@ -389,7 +385,7 @@ pub(crate) fn easy(
             _ => return Ok(None),
         },
         #[cfg(feature = "regex")]
-        Code::Matches => Cell::boolean(program.extra().patterns[step.b as usize].is_match(values.get(a, first).as_str()?)),
+        Code::Matches => Cell::boolean(program.pattern(step.b).is_match(values.get(a, first).as_str()?)),
         Code::Contains => Cell::boolean(contains(values.get(a, first), values.get(b, second))?),
         Code::CaseIs | Code::CaseIsNot => {
             let text = values.get(a, first).as_str()?;
@@ -456,7 +452,7 @@ pub(crate) fn easy(
                 // A variable keeps its type.
                 Code::Assign
                     if a.tag != Tag::Kept
-                        && (old.tag == Tag::Unset || program.setup.untyped || old.tag == a.tag && a.scalar().is_some()) =>
+                        && (old.tag == Tag::Unset || program.setup().untyped || old.tag == a.tag && a.scalar().is_some()) =>
                 {
                     a
                 }

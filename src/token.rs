@@ -78,7 +78,7 @@ pub(crate) struct Name {
 const JOINED: u32 = 1 << 31;
 
 /// Longest text there can be, so that a place in it leaves a bit.
-const MAX_TEXT: usize = JOINED as usize - 1;
+pub(crate) const MAX_TEXT: usize = JOINED as usize - 1;
 
 /// The content of a string literal: where it is, and whether it has an escape in it.
 #[derive(Clone, Copy, Debug)]

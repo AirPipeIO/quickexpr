@@ -99,6 +99,53 @@ fn a_variable_keeps_its_type_between_evaluations() {
     assert_eq!(variables.insert("a", "text"), Some(Value::Float(2.5)));
 }
 
+/// A name that a comment interrupts is in the text only in parts, and one that is made during the evaluation not at all.
+#[test]
+fn names_that_are_not_in_the_text() {
+    let variables = Variables::from([("price", 5), ("größe", 7), ("qty", 3)]);
+    let text = "pri/* the */ce * gr/**/öße + price - qty + unk/**/nown";
+    let compiler = Compiler::new();
+    for compiler in [compiler, compiler.short_circuit(), compiler.locate_errors(), compiler.max_built_bytes(1 << 20)] {
+        let expr = compiler.compile(text.trim_end_matches(" + unk/**/nown")).unwrap();
+        assert_eq!(expr.clone().eval_with(&variables), Ok(Value::Int(37)));
+        let missing = compiler.compile(text).unwrap().eval_with(&variables).unwrap_err();
+        assert!(missing.to_string().contains("\"unknown\""), "{missing}");
+
+        let mut store = variables.clone();
+        let expr = compiler.compile("t/**/otal = pri//\nce; tot/**/al += 1; \"q\" + \"ty\" = 9; total + qt/**/y").unwrap();
+        assert_eq!(expr.eval_mut(&mut store), Ok(Value::Int(15)));
+        assert_eq!((&store["total"], &store["qty"]), (&Value::Int(6), &Value::Int(9)));
+
+        // The same for a store that is asked again after each assignment.
+        let mut meter = Meter { level: 1.0, history: Vec::new() };
+        let expr = compiler.compile("l/**/evel = le/**/vel + 25; level; lev/**/el - 1").unwrap();
+        assert_eq!(expr.eval_mut(&mut meter), Ok(Value::Float(9.0)));
+
+        // A compiler's names are variables too if any name may be assigned to.
+        let names = ["not in the text", "", "a"];
+        let expr = compiler.names(&names).compile("\"a\" + \"\" += 1; \"\" = 5; a").unwrap();
+        assert_eq!(expr.eval(&[0.into(), 1.into(), 2.into()]), Ok(Value::Int(3)));
+    }
+}
+
+#[test]
+fn any_number_of_names() {
+    for n in [1, 3, 4, 5, 15, 16, 17, 18, 100, 1000] {
+        let names: Vec<_> = (0..n).map(|n| format!("n{n}")).collect();
+        let values: Variables = names.iter().zip(1i64..).map(|(name, value)| (name.as_str(), value)).collect();
+        // Each is read twice.
+        let text = format!("{} + {}", names.join(" + "), names.join(" + "));
+        let compiler = Compiler::new().max_operators(usize::MAX).max_code_len(usize::MAX);
+        let sum = n * (n + 1);
+        assert_eq!(compiler.compile(&text).unwrap().eval_with(&values), Ok(Value::Int(sum)), "{n}");
+        // And assigned to.
+        let text = format!("{}; {text}", names.iter().map(|name| format!("{name} += 1")).collect::<Vec<_>>().join(";"));
+        let mut store = values.clone();
+        assert_eq!(compiler.compile(&text).unwrap().eval_mut(&mut store), Ok(Value::Int(sum + 2 * n)), "{n}");
+        assert_eq!(store[&names[n as usize - 1]], Value::Int(n + 1));
+    }
+}
+
 /// A store with rules of its own.
 struct Meter {
     level: f64,
