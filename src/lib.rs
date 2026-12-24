@@ -109,6 +109,7 @@ mod cell;
 mod compile;
 mod compiler;
 mod error;
+mod floats;
 mod frame;
 mod function;
 mod ops;
@@ -178,6 +179,23 @@ impl Expr {
     pub fn eval<'a>(&'a self, slots: &'a [Value<'a>]) -> Result<Value<'a>, Error> {
         self.0.run(slots)
     }
+    /// Evaluate with a float for each slot, to a number. The result is the one that [`eval`](Expr::eval) gives
+    /// for the same floats, as a float.
+    ///
+    /// This is the fastest way to evaluate a formula. The first call prepares it.
+    ///
+    /// ```
+    /// use quickexpr::Compiler;
+    ///
+    /// let area = Compiler::new().names(&["width", "height"]).compile("width * height / 2")?;
+    /// assert_eq!(area.eval_floats(&[3.0, 5.0])?, 7.5);
+    /// # Ok::<(), quickexpr::Error>(())
+    /// ```
+    #[inline]
+    pub fn eval_floats(&self, slots: &[f64]) -> Result<f64, Error> {
+        self.0.run_floats(slots)
+    }
+
     /// Evaluate to a boolean; anything else is an error.
     #[inline]
     pub fn eval_bool(&self, slots: &[Value<'_>]) -> Result<bool, Error> {

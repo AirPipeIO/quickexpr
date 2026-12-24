@@ -91,6 +91,13 @@ fn main() {
                 _ => unreachable!(),
             }
         }
+        "quickexpr-floats" => {
+            if !case.number { return println!("-"); }
+            let text = sq("math::sqrt");
+            let make = || quickexpr::Compiler::new().names(case.names).compile(black_box(&text)).unwrap();
+            let e = make();
+            go(&a[3], n, &mut || { black_box(make()); }, &mut |i| e.eval_floats(&black_box(&numbers[i & 1])[..case.names.len()]).unwrap());
+        }
         "evalexpr" => {
             use evalexpr::*;
             let text = sq("math::sqrt");
