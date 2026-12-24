@@ -1,12 +1,10 @@
-//! Text to tokens, in two passes as evalexpr makes them. The first finds strings, comments and
-//! words and counts what the limits count; the second joins characters into operators and reads
-//! numbers. A comment leaves nothing behind, so what stands either side of it joins up.
+//! Text to tokens, one at a time. They are evalexpr 11.3.1's, which are made in two passes: the first
+//! finds strings, comments and words, and the second joins characters into operators and reads numbers.
+//! Here both are one, and only an error looks at the rest of the text, for one that the first pass
+//! would have found. A comment leaves nothing behind, so what stands either side of it joins up.
 
 use crate::error::{Error, Span};
-use crate::value::Value;
-use crate::{Compiler, Part, MAX_CODE_LEN};
-use std::ops::Range;
-use std::str::Chars;
+use crate::{Compiler, Part};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Binary {
@@ -31,14 +29,34 @@ pub(crate) enum Binary {
     OrElse,
 }
 
+/// A name in the text: where it is, in bytes. One that a comment interrupts is put together in
+/// [`Lexer::joined`], and has the highest bit set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Name {
+    start: u32,
+    end: u32,
+}
+
+const JOINED: u32 = 1 << 31;
+
+/// Longest text there can be, so that a place in it leaves a bit.
+const MAX_TEXT: usize = JOINED as usize - 1;
+
+/// The content of a string literal: where it is, and whether it has an escape in it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Text {
+    pub start: u32,
+    pub end: u32,
+    pub escaped: bool,
+}
+
 /// A stretch of a string literal.
-#[derive(Clone, Debug)]
 pub(crate) enum Piece {
-    Text(String),
+    Text(Text),
     Slot(u32),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum Token {
     /// Any binary operator but `-`, which may also be unary.
     Binary(Binary),
@@ -52,374 +70,611 @@ pub(crate) enum Token {
     CloseSquare,
     Comma,
     Semicolon,
-    Word(String),
-    Value(Value<'static>),
+    Word(Name),
+    Int(i64),
+    Float(f64),
+    Boolean(bool),
+    Text(Text),
     Slot(u32),
-    /// A string literal with slots in it.
-    Template(Vec<Piece>),
+    /// A string literal with slots in it, and the first of them in [`Source::slots`].
+    Template(Text, u32),
 }
 
 impl Token {
     /// Whether the token starts a value, which makes a name before it a call.
     pub(crate) fn starts_value(&self) -> bool {
-        matches!(self, Token::Open | Token::Word(_) | Token::Value(_) | Token::Slot(_) | Token::Template(_))
+        use Token::*;
+        matches!(self, Open | Word(_) | Int(_) | Float(_) | Boolean(_) | Text(_) | Slot(_) | Template(..))
     }
     /// Whether the token ends a value, which makes a `-` after it a subtraction.
     pub(crate) fn ends_value(&self) -> bool {
-        matches!(self, Token::Close | Token::CloseSquare | Token::Word(_) | Token::Value(_) | Token::Slot(_) | Token::Template(_))
+        matches!(self, Token::Close | Token::CloseSquare) || self.starts_value() && !matches!(self, Token::Open)
     }
 }
 
-/// What the first pass leaves.
-enum Raw {
+/// An expression's text in one piece, and the slots between.
+#[derive(Clone, Copy)]
+pub(crate) struct Source<'t> {
+    pub text: &'t str,
+    /// Each slot, and where in the text it is: before the byte there. In order.
+    pub slots: &'t [(u32, u32)],
+}
+
+impl<'t> Source<'t> {
+    /// The source of an expression in parts. More than one are put together in `text` and `slots`.
+    pub(crate) fn new(parts: &'t [Part<'_>], text: &'t mut String, slots: &'t mut Vec<(u32, u32)>) -> Result<Self, Error> {
+        if let [Part::Text(text)] = parts {
+            return Source { text, slots: &[] }.checked();
+        }
+        text.reserve(parts.iter().map(|part| if let Part::Text(text) = part { text.len() } else { 0 }).sum());
+        for part in parts {
+            match part {
+                Part::Text(more) => text.push_str(more),
+                Part::Slot(slot) => {
+                    let index = u32::try_from(*slot).map_err(|_| Error::MissingSlot(*slot))?;
+                    slots.push((text.len().min(MAX_TEXT) as u32, index));
+                }
+            }
+        }
+        Source { text, slots }.checked()
+    }
+
+    fn checked(self) -> Result<Self, Error> {
+        match self.text.len() <= MAX_TEXT {
+            true => Ok(self),
+            false => Err(Error::TooLong(MAX_TEXT)),
+        }
+    }
+
+    /// The content of a string literal.
+    pub(crate) fn unescaped(&self, text: Text) -> String {
+        let content = &self.text[text.start as usize..text.end as usize];
+        if !text.escaped {
+            return content.into();
+        }
+        let mut unescaped = String::with_capacity(content.len());
+        let mut chars = content.chars();
+        while let Some(c) = chars.next() {
+            // The lexer let nothing else than `\"` and `\\` through.
+            unescaped.extend(if c == '\\' { chars.next() } else { Some(c) });
+        }
+        unescaped
+    }
+
+    /// The text and slots of a string literal with slots, in order: each slot, or a stretch of text.
+    pub(crate) fn pieces(&self, text: Text, first: u32, mut each: impl FnMut(Piece)) {
+        let mut start = text.start;
+        for &(at, slot) in self.slots[first as usize..].iter().take_while(|(at, _)| *at <= text.end) {
+            if at > start {
+                each(Piece::Text(Text { start, end: at, ..text }));
+            }
+            each(Piece::Slot(slot));
+            start = at;
+        }
+        if text.end > start {
+            each(Piece::Text(Text { start, ..text }));
+        }
+    }
+}
+
+/// What a byte is outside a string.
+#[derive(Clone, Copy, PartialEq)]
+enum Class {
+    /// Part of a word.
+    Word,
     Space,
-    /// A character that is, or is part of, an operator.
-    Operator(char),
-    /// Where the word is in the text of all words.
-    Word(Range<usize>),
-    String(String),
-    Template(Vec<Piece>),
-    Slot(u32),
+    Operator,
+    Quote,
+    /// The start of a longer character, which is part of a word unless it is a space.
+    Long,
+    /// `[` and `]`, which are part of a word or operators.
+    Square,
 }
 
-enum Input {
-    Char(char),
-    Slot(usize),
+const CLASSES: [Class; 256] = {
+    let mut classes = [Class::Word; 256];
+    let mut i = 0;
+    while i < 256 {
+        classes[i] = match i as u8 {
+            // What `char::is_whitespace` is true of.
+            b'\t' | b'\n' | 0x0b | 0x0c | b'\r' | b' ' => Class::Space,
+            b'(' | b')' | b'+' | b'-' | b'*' | b'/' | b'%' | b'^' | b'=' => Class::Operator,
+            b'!' | b'<' | b'>' | b'&' | b'|' | b',' | b';' => Class::Operator,
+            b'"' => Class::Quote,
+            b'[' | b']' => Class::Square,
+            0x80.. => Class::Long,
+            _ => Class::Word,
+        };
+        i += 1;
+    }
+    classes
+};
+
+pub(crate) struct Lexer<'t> {
+    pub source: Source<'t>,
+    /// Words that a comment interrupts.
+    joined: String,
+    at: usize,
+    /// Where the next slot is, or the end of the text.
+    stop: usize,
+    /// How many slots were passed.
+    slots: usize,
+    /// Where the last token is.
+    pub start: usize,
+    pub end: usize,
+    square: bool,
+    operators: Limit,
+    code: Limit,
 }
 
-/// The characters and slots of an expression, one by one.
-struct Reader<'p> {
-    parts: std::slice::Iter<'p, Part<'p>>,
-    /// What is left of the text it is in.
-    text: Chars<'p>,
-    /// Where that text ends, counted through all of them.
-    end: usize,
+/// How much more there may be of something.
+struct Limit {
+    left: usize,
+    max: usize,
 }
 
-impl<'p> Reader<'p> {
-    fn new(parts: &'p [Part<'p>]) -> Self {
-        Reader { parts: parts.iter(), text: "".chars(), end: 0 }
+impl Limit {
+    fn new(max: usize) -> Self {
+        Self { left: max, max }
+    }
+    /// Count so many, or say how many of them there may be.
+    #[inline]
+    fn take(&mut self, n: usize) -> Result<(), usize> {
+        match self.left.checked_sub(n) {
+            Some(left) => {
+                self.left = left;
+                Ok(())
+            }
+            None => Err(self.left),
+        }
+    }
+}
+
+impl<'t> Lexer<'t> {
+    pub(crate) fn new(compiler: &Compiler<'_>, source: Source<'t>) -> Self {
+        let mut lexer = Lexer {
+            source,
+            joined: String::new(),
+            at: 0,
+            stop: 0,
+            slots: 0,
+            start: 0,
+            end: 0,
+            square: compiler.square_brackets,
+            operators: Limit::new(compiler.max_operators),
+            code: Limit::new(compiler.max_code_len),
+        };
+        lexer.find_stop();
+        lexer
     }
 
-    /// Where the next character is, in bytes.
-    fn at(&self) -> usize {
-        self.end - self.text.as_str().len()
-    }
-
-    fn next(&mut self) -> Option<Input> {
-        loop {
-            if let Some(c) = self.text.next() {
-                return Some(Input::Char(c));
-            }
-            match self.parts.next()? {
-                Part::Text(text) => self.enter(text),
-                Part::Slot(slot) => return Some(Input::Slot(*slot)),
-            }
+    pub(crate) fn name(&self, name: Name) -> &str {
+        match name.start & JOINED {
+            0 => &self.source.text[name.start as usize..name.end as usize],
+            _ => &self.joined[(name.start - JOINED) as usize..name.end as usize],
         }
     }
 
-    /// The next character, if it is not a slot that comes next.
-    fn peek(&mut self) -> Option<char> {
+    pub(crate) fn span(&self) -> Span {
+        Span { start: self.start, end: self.end }
+    }
+
+    pub(crate) fn set_span(&mut self, span: Span) {
+        (self.start, self.end) = (span.start, span.end);
+    }
+
+    fn find_stop(&mut self) {
+        self.stop = self.source.slots.get(self.slots).map_or(self.source.text.len(), |slot| slot.0 as usize);
+    }
+
+    /// The next byte, if it is not a slot that comes next.
+    #[inline]
+    fn peek(&self) -> Option<u8> {
+        match self.at < self.stop {
+            true => self.source.text.as_bytes().get(self.at).copied(),
+            false => None,
+        }
+    }
+
+    #[inline]
+    fn class(&self, byte: u8) -> Class {
+        match CLASSES[byte as usize] {
+            Class::Square if self.square => Class::Operator,
+            Class::Square => Class::Word,
+            Class::Long if self.long_space().is_none() => Class::Word,
+            Class::Long => Class::Space,
+            class => class,
+        }
+    }
+
+    /// The length of the character here, if it is a space.
+    #[cold]
+    fn long_space(&self) -> Option<usize> {
+        self.source.text[self.at..].chars().next().filter(|c| c.is_whitespace()).map(char::len_utf8)
+    }
+
+    /// Count characters of code.
+    #[inline]
+    fn count(&mut self, characters: usize) -> Result<(), Error> {
+        self.code.take(characters).map_err(|_| Error::TooLong(self.code.max))
+    }
+
+    /// The next token. After it, and after an error, `start` and `end` say where it is.
+    #[inline]
+    pub(crate) fn next(&mut self) -> Result<Option<Token>, Error> {
         loop {
-            if let Some(c) = self.text.clone().next() {
-                return Some(c);
-            }
-            match self.parts.as_slice().first()? {
-                Part::Text(text) => {
-                    self.parts.next();
-                    self.enter(text);
+            self.start = self.at;
+            let Some(byte) = self.peek() else { return self.slot() };
+            match self.class(byte) {
+                Class::Word => return self.word().map(Some),
+                Class::Space => {
+                    self.at += if byte < 0x80 { 1 } else { self.long_space().unwrap_or(1) };
+                    self.end = self.at;
+                    self.count(1)?;
                 }
-                Part::Slot(_) => return None,
+                Class::Quote => return self.string().map(Some),
+                _ => {
+                    if byte == b'/' && self.skip_comment()? {
+                        continue;
+                    }
+                    self.operator_character(byte)?;
+                    return self.operator(byte).map(Some);
+                }
             }
         }
     }
 
-    /// Take the letters, digits, `_`, `.` and `:` that come next, up to `most` of them. They are always
-    /// part of a word; what else is, `read` decides one by one.
-    fn word(&mut self, most: usize) -> &'p str {
-        let text = self.text.as_str();
-        let plain = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':');
-        let len = text.bytes().take(most).take_while(plain).count();
-        let (word, rest) = text.split_at(len);
-        self.text = rest.chars();
-        word
+    /// The slot that is here, or the end.
+    fn slot(&mut self) -> Result<Option<Token>, Error> {
+        self.end = self.at;
+        let Some(&(_, slot)) = self.source.slots.get(self.slots) else { return Ok(None) };
+        self.slots += 1;
+        self.find_stop();
+        self.count(1)?;
+        Ok(Some(Token::Slot(slot)))
     }
 
-    fn enter(&mut self, text: &'p str) {
-        self.text = text.chars();
-        self.end += text.len();
+    /// Take the character of an operator, or of a part of one.
+    #[inline]
+    fn operator_character(&mut self, byte: u8) -> Result<(), Error> {
+        self.at += 1;
+        self.end = self.at;
+        let counted = match matches!(byte, b')' | b']') || self.operators.take(1).is_ok() {
+            true => self.count(1),
+            false => Err(Error::TooManyOperators(self.operators.max)),
+        };
+        if counted.is_err() {
+            self.start = self.at - 1;
+        }
+        counted
     }
 
-    /// Skip the rest of a comment, if the `/` just read starts one.
+    /// Skip a comment, if one starts here, where a `/` is.
     fn skip_comment(&mut self) -> Result<bool, Error> {
-        match self.peek() {
-            Some('/') => {
-                while !matches!(self.next(), Some(Input::Char('\n')) | None) {}
-                Ok(true)
-            }
-            Some('*') => {
-                self.next();
-                while let Some(next) = self.next() {
-                    if matches!(next, Input::Char('*')) && self.peek() == Some('/') {
-                        self.next();
-                        return Ok(true);
+        if self.at + 1 >= self.stop {
+            return Ok(false);
+        }
+        let bytes = self.source.text.as_bytes();
+        self.at = match bytes[self.at + 1] {
+            b'/' => bytes[self.at..].iter().position(|b| *b == b'\n').map_or(bytes.len() + 1, |n| self.at + n + 1),
+            b'*' => {
+                let mut from = self.at + 2;
+                loop {
+                    let Some(n) = bytes.get(from..).and_then(|rest| rest.windows(2).position(|pair| pair == b"*/")) else {
+                        (self.start, self.end) = (self.at, bytes.len());
+                        return Err(Error::UnmatchedComment);
+                    };
+                    // With a slot between the two, it is not the end.
+                    from += n + 1;
+                    self.pass_slots(from);
+                    if self.source.slots.get(self.slots).map_or(true, |slot| slot.0 as usize != from) {
+                        break from + 1;
                     }
                 }
-                Err(Error::UnmatchedComment)
             }
-            _ => Ok(false),
+            _ => return Ok(false),
+        };
+        // What is in a comment is not there. At the end of the text, neither is what follows.
+        self.pass_slots(self.at);
+        self.at = self.at.min(bytes.len());
+        self.find_stop();
+        Ok(true)
+    }
+
+    /// Pass the slots before this place.
+    fn pass_slots(&mut self, place: usize) {
+        while self.source.slots.get(self.slots).is_some_and(|slot| (slot.0 as usize) < place) {
+            self.slots += 1;
         }
     }
 
-    /// The rest of a string, after its opening quote.
-    fn read_string(&mut self) -> Result<Raw, Error> {
-        let (mut pieces, mut text) = (Vec::new(), String::new());
-        while let Some(next) = self.next() {
-            match next {
-                Input::Char('"') => {
-                    if pieces.is_empty() {
-                        return Ok(Raw::String(text));
-                    }
-                    if !text.is_empty() {
-                        pieces.push(Piece::Text(text));
-                    }
-                    return Ok(Raw::Template(pieces));
-                }
-                Input::Char('\\') => match self.next() {
-                    Some(Input::Char(c @ ('"' | '\\'))) => text.push(c),
-                    Some(Input::Char(c)) => return Err(Error::IllegalEscape(Some(c))),
-                    Some(Input::Slot(_)) | None => return Err(Error::IllegalEscape(None)),
-                },
-                Input::Char(c) => text.push(c),
-                Input::Slot(index) => {
-                    if !text.is_empty() {
-                        pieces.push(Piece::Text(std::mem::take(&mut text)));
-                    }
-                    pieces.push(Piece::Slot(slot(index)?));
-                }
-            }
-        }
-        Err(Error::UnmatchedQuote)
-    }
-}
-
-fn slot(index: usize) -> Result<u32, Error> {
-    u32::try_from(index).map_err(|_| Error::MissingSlot(index))
-}
-
-/// What the first pass makes.
-struct Read {
-    raws: Vec<Raw>,
-    /// The text of all words.
-    words: String,
-    /// Where each of `raws` is, if errors are to say it.
-    spans: Vec<Span>,
-}
-
-impl Read {
-    /// The first pass. An error is about what lies between `start` and where the reader is then.
-    fn read(&mut self, compiler: &Compiler<'_>, input: &mut Reader<'_>, start: &mut usize) -> Result<(), Error> {
-        let (locate, square) = (compiler.locate_errors, compiler.square_brackets);
-        let (mut operators, mut code) = (0, 0);
+    /// Skip comments before what may join up with what was read.
+    #[inline]
+    fn joins(&mut self) -> Result<Option<u8>, Error> {
         loop {
-            if locate {
-                *start = input.at();
+            match self.peek() {
+                Some(b'/') if self.skip_comment()? => {}
+                next => return Ok(next),
             }
-            let Some(next) = input.next() else { return Ok(()) };
-            let raw = match next {
-                Input::Slot(index) => Raw::Slot(slot(index)?),
-                Input::Char('"') => input.read_string()?,
-                Input::Char('/') if input.skip_comment()? => continue,
-                Input::Char(c) => match c {
-                    '(' | '+' | '-' | '*' | '/' | '%' | '^' | '=' | '!' | '<' | '>' | '&' | '|' | ',' | ';' => {
-                        operators += 1;
-                        Raw::Operator(c)
-                    }
-                    ')' => Raw::Operator(c),
-                    '[' if square => {
-                        operators += 1;
-                        Raw::Operator(c)
-                    }
-                    ']' if square => Raw::Operator(c),
-                    c if c.is_whitespace() => Raw::Space,
-                    c => {
-                        let from = self.words.len();
-                        self.words.push(c);
-                        // One more than there may be, for the check below to find.
-                        let more = input.word(compiler.max_code_len.saturating_sub(code));
-                        self.words.push_str(more);
-                        code += more.len();
-                        // After a comment inside it, a word goes on.
-                        if let Some(Raw::Word(word)) = self.raws.last_mut() {
-                            word.end = self.words.len();
-                            code += 1;
-                            if code > compiler.max_code_len {
-                                *start = input.at() - self.words.chars().next_back().map_or(0, char::len_utf8);
-                                return Err(Error::TooLong(compiler.max_code_len));
-                            }
-                            if let Some(word) = self.spans.last_mut() {
-                                word.end = input.at();
-                            }
-                            continue;
-                        }
-                        Raw::Word(from..self.words.len())
-                    }
-                },
-            };
-            if operators > compiler.max_operators {
-                return Err(Error::TooManyOperators(compiler.max_operators));
-            }
-            self.raws.push(raw);
-            if locate {
-                self.spans.push(Span { start: *start, end: input.at() });
-            }
-            code += 1;
-            if code > compiler.max_code_len {
-                if let Some(Raw::Word(_)) = self.raws.last() {
-                    *start = input.at() - self.words.chars().next_back().map_or(0, char::len_utf8);
+        }
+    }
+
+    /// Take the next character if it is this one.
+    #[inline]
+    fn next_is(&mut self, wanted: u8) -> Result<bool, Error> {
+        if self.joins()? != Some(wanted) {
+            return Ok(false);
+        }
+        self.operator_character(wanted)?;
+        Ok(true)
+    }
+
+    fn operator(&mut self, byte: u8) -> Result<Token, Error> {
+        let or_equal = |lexer: &mut Self, alone, with| lexer.next_is(b'=').map(|equal| if equal { with } else { alone });
+        let arithmetic = |lexer: &mut Self, operator| or_equal(lexer, Token::Binary(operator), Token::Assign(Some(operator)));
+        match byte {
+            b'(' => Ok(Token::Open),
+            b')' => Ok(Token::Close),
+            b'[' => Ok(Token::OpenSquare),
+            b']' => Ok(Token::CloseSquare),
+            b',' => Ok(Token::Comma),
+            b';' => Ok(Token::Semicolon),
+            b'+' => arithmetic(self, Binary::Add),
+            b'-' => or_equal(self, Token::Minus, Token::Assign(Some(Binary::Sub))),
+            b'*' => arithmetic(self, Binary::Mul),
+            b'/' => arithmetic(self, Binary::Div),
+            b'%' => arithmetic(self, Binary::Rem),
+            b'^' => arithmetic(self, Binary::Pow),
+            b'=' => or_equal(self, Token::Assign(None), Token::Binary(Binary::Eq)),
+            b'!' => or_equal(self, Token::Not, Token::Binary(Binary::Ne)),
+            b'>' => or_equal(self, Token::Binary(Binary::Gt), Token::Binary(Binary::Ge)),
+            b'<' => or_equal(self, Token::Binary(Binary::Lt), Token::Binary(Binary::Le)),
+            _ => {
+                if !self.next_is(byte)? {
+                    return Err(self.partial(byte));
                 }
-                return Err(Error::TooLong(compiler.max_code_len));
+                arithmetic(self, if byte == b'&' { Binary::And } else { Binary::Or })
             }
         }
     }
-}
 
-fn read(compiler: &Compiler<'_>, parts: &[Part<'_>]) -> Result<Read, Error> {
-    let size = parts.iter().map(|part| if let Part::Text(text) = part { text.len() } else { 1 }).sum::<usize>();
-    let size = size.min(MAX_CODE_LEN);
-    let mut read = Read { raws: Vec::with_capacity(size), words: String::with_capacity(size), spans: Vec::new() };
-    let (mut input, mut start) = (Reader::new(parts), 0);
-    match read.read(compiler, &mut input, &mut start) {
-        Ok(()) => Ok(read),
-        Err(e) => {
-            let end = input.at();
-            if let Error::IllegalEscape(c) = e {
-                start = end - 1 - c.map_or(0, char::len_utf8);
+    /// The error of a `&` or `|` alone, which shows what follows it.
+    #[cold]
+    fn partial(&mut self, first: u8) -> Error {
+        let place = (self.start, self.end);
+        match self.shown() {
+            Ok(second) => {
+                (self.start, self.end) = place;
+                Error::PartialOperator { first: first as char, second: second.map(Into::into) }
             }
-            Err(compiler.at(Span { start, end }, e))
+            Err(error) => error,
         }
     }
-}
 
-/// The tokens, and where each is if errors are to say it.
-pub(crate) fn tokens(compiler: &Compiler<'_>, parts: &[Part<'_>]) -> Result<(Vec<Token>, Vec<Span>), Error> {
-    let Read { raws, words, spans } = read(compiler, parts)?;
-    let count = raws.len();
-    let mut raws = raws.into_iter();
-    let mut tokens = Vec::with_capacity(count);
-    let mut places = Vec::new();
-    while let Some(raw) = raws.next() {
-        let first = count - raws.len() - 1;
-        // From the first to the last that the token took.
-        let place = |raws: &Raws| spans[first].join(spans[count - raws.len() - 1]);
-        tokens.push(match raw {
-            Raw::Space => continue,
-            Raw::Slot(slot) => Token::Slot(slot),
-            Raw::String(text) => Token::Value(text.into()),
-            Raw::Template(pieces) => Token::Template(pieces),
-            Raw::Word(word) => word_token(&words[word], &mut raws, &words),
-            Raw::Operator(c) => match operator_token(c, &mut raws, &words) {
-                Ok(token) => token,
-                Err(e) if spans.is_empty() => return Err(e),
-                Err(e) => return Err(spans[first].locate(e)),
+    /// Take what comes next, a space too, as an error shows it.
+    fn shown(&mut self) -> Result<Option<String>, Error> {
+        self.start = self.at;
+        let Some(byte) = self.peek() else {
+            return Ok(self.slot()?.map(|_| format!("slot {}", self.source.slots[self.slots - 1].1)));
+        };
+        Ok(Some(match self.class(byte) {
+            Class::Word => {
+                let name = self.name_here()?;
+                self.name(name).into()
+            }
+            Class::Quote => match self.string()? {
+                Token::Template(text, first) => {
+                    let mut shown = String::new();
+                    self.source.pieces(text, first, |piece| match piece {
+                        Piece::Text(text) => shown += &self.source.unescaped(text),
+                        Piece::Slot(slot) => shown += &format!("slot {slot}"),
+                    });
+                    format!("{shown:?}")
+                }
+                Token::Text(text) => format!("{:?}", self.source.unescaped(text)),
+                _ => String::new(),
             },
-        });
-        if !spans.is_empty() {
-            places.push(place(&raws));
-        }
-    }
-    Ok((tokens, places))
-}
-
-type Raws = std::vec::IntoIter<Raw>;
-
-/// Take the next character if it is this one.
-fn next_is(raws: &mut Raws, wanted: char) -> bool {
-    let found = matches!(raws.as_slice(), [Raw::Operator(c), ..] if *c == wanted);
-    if found {
-        raws.next();
-    }
-    found
-}
-
-fn operator_token(c: char, raws: &mut Raws, words: &str) -> Result<Token, Error> {
-    // `+`, or `+=`.
-    let arithmetic = |operator, raws: &mut Raws| match next_is(raws, '=') {
-        true => Token::Assign(Some(operator)),
-        false if operator == Binary::Sub => Token::Minus,
-        false => Token::Binary(operator),
-    };
-    // `>`, or `>=`.
-    let or_equal = |alone, with, raws: &mut Raws| if next_is(raws, '=') { with } else { alone };
-    Ok(match c {
-        '(' => Token::Open,
-        ')' => Token::Close,
-        '[' => Token::OpenSquare,
-        ']' => Token::CloseSquare,
-        ',' => Token::Comma,
-        ';' => Token::Semicolon,
-        '+' => arithmetic(Binary::Add, raws),
-        '-' => arithmetic(Binary::Sub, raws),
-        '*' => arithmetic(Binary::Mul, raws),
-        '/' => arithmetic(Binary::Div, raws),
-        '%' => arithmetic(Binary::Rem, raws),
-        '^' => arithmetic(Binary::Pow, raws),
-        '=' => or_equal(Token::Assign(None), Token::Binary(Binary::Eq), raws),
-        '!' => or_equal(Token::Not, Token::Binary(Binary::Ne), raws),
-        '>' => or_equal(Token::Binary(Binary::Gt), Token::Binary(Binary::Ge), raws),
-        '<' => or_equal(Token::Binary(Binary::Lt), Token::Binary(Binary::Le), raws),
-        _ => {
-            if !next_is(raws, c) {
-                let second = raws.next().map(|raw| raw.shown(words).into());
-                return Err(Error::PartialOperator { first: c, second });
+            Class::Space => {
+                self.at += self.long_space().unwrap_or(1);
+                self.end = self.at;
+                self.count(1)?;
+                " ".into()
             }
-            arithmetic(if c == '&' { Binary::And } else { Binary::Or }, raws)
-        }
-    })
-}
+            _ => {
+                self.operator_character(byte)?;
+                (byte as char).into()
+            }
+        }))
+    }
 
-impl Raw {
-    /// The text of it, for an error.
-    fn shown(&self, words: &str) -> String {
-        match self {
-            Raw::Space => " ".into(),
-            Raw::Operator(c) => c.to_string(),
-            Raw::Word(word) => words[word.clone()].into(),
-            Raw::Slot(slot) => format!("slot {slot}"),
-            Raw::String(text) => format!("{text:?}"),
-            Raw::Template(pieces) => {
-                let text = |piece: &Piece| match piece {
-                    Piece::Text(text) => text.clone(),
-                    Piece::Slot(slot) => format!("slot {slot}"),
-                };
-                format!("{:?}", pieces.iter().map(text).collect::<String>())
+    /// The rest of a string, whose opening quote is here.
+    fn string(&mut self) -> Result<Token, Error> {
+        let (bytes, first) = (self.source.text.as_bytes(), self.slots);
+        let start = self.at + 1;
+        let (mut at, mut escaped) = (start, false);
+        loop {
+            match bytes.get(at) {
+                Some(b'"') => break,
+                Some(b'\\') => {
+                    at += 1;
+                    self.pass_slots(at);
+                    self.find_stop();
+                    (self.start, self.end) = (at - 1, at);
+                    // The character before a slot or the end escapes nothing.
+                    if at >= self.stop {
+                        return Err(Error::IllegalEscape(None));
+                    }
+                    if !matches!(bytes[at], b'"' | b'\\') {
+                        let escape = self.source.text[at..].chars().next();
+                        self.end += escape.map_or(0, char::len_utf8);
+                        // So that the rest can be looked at.
+                        self.at = self.end;
+                        return Err(Error::IllegalEscape(escape));
+                    }
+                    escaped = true;
+                    at += 1;
+                }
+                Some(_) => at += 1,
+                None => {
+                    self.end = at;
+                    return Err(Error::UnmatchedQuote);
+                }
             }
         }
+        // Slots up to the closing quote are in the string.
+        self.start = start - 1;
+        self.at = at + 1;
+        self.end = self.at;
+        self.pass_slots(self.at);
+        self.find_stop();
+        self.count(1)?;
+        let text = Text { start: start as u32, end: at as u32, escaped };
+        Ok(if self.slots == first { Token::Text(text) } else { Token::Template(text, first as u32) })
     }
-}
 
-fn word_token(word: &str, raws: &mut Raws, words: &str) -> Token {
-    let int = match word.strip_prefix("0x") {
-        Some(hex) => i64::from_str_radix(hex, 16),
-        None => word.parse(),
-    };
-    if let Ok(int) = int {
-        return Token::Value(Value::Int(int));
+    /// Take the characters of a word up to the first that is none.
+    #[inline]
+    fn word_end(&mut self) -> Result<(), Error> {
+        let start = self.at;
+        let mut long = 0;
+        while let Some(byte) = self.peek() {
+            if CLASSES[byte as usize] == Class::Word {
+                self.at += 1;
+            } else if self.class(byte) == Class::Word {
+                // The bytes of a character after its first are not counted.
+                let size = self.source.text[self.at..].chars().next().map_or(1, char::len_utf8);
+                self.at += size;
+                long += size - 1;
+            } else {
+                break;
+            }
+        }
+        self.end = self.at;
+        self.code.take(self.at - start - long).map_err(|left| {
+            // The first character that is too many is what the error is about.
+            if let Some((at, c)) = self.source.text[start..self.end].char_indices().nth(left) {
+                (self.start, self.end) = (start + at, start + at + c.len_utf8());
+            }
+            Error::TooLong(self.code.max)
+        })
     }
-    if let Ok(float) = word.parse() {
-        return Token::Value(Value::Float(float));
-    }
-    if let Ok(boolean) = word.parse() {
-        return Token::Value(Value::Boolean(boolean));
-    }
-    // `1e-3` arrives in three pieces, since `-` is an operator.
-    if let [Raw::Operator(sign @ ('+' | '-')), Raw::Word(exponent), ..] = raws.as_slice() {
-        // Only a word that is a number up to its `e` can be the start of one.
-        let number = word.starts_with(|c: char| c.is_ascii_digit() || c == '.');
-        if let Some(Ok(float)) = number.then(|| format!("{word}{sign}{}", &words[exponent.clone()]).parse()) {
-            raws.nth(1);
-            return Token::Value(Value::Float(float));
+
+    /// Take the whole word that starts here.
+    #[inline]
+    fn name_here(&mut self) -> Result<Name, Error> {
+        let start = self.at as u32;
+        self.word_end()?;
+        let name = Name { start, end: self.end as u32 };
+        match self.peek() {
+            Some(b'/') => self.join(name),
+            _ => Ok(name),
         }
     }
-    Token::Word(word.into())
+
+    fn word(&mut self) -> Result<Token, Error> {
+        let name = self.name_here()?;
+        let word = self.name(name);
+        match word.as_bytes().first() {
+            Some(b'0'..=b'9' | b'.') => self.number(name),
+            Some(b't') if word == "true" => Ok(Token::Boolean(true)),
+            Some(b'f') if word == "false" => Ok(Token::Boolean(false)),
+            // `inf`, `infinity` and `nan`, in any case.
+            Some(b'i' | b'I' | b'n' | b'N') => Ok(word.parse().map_or(Token::Word(name), Token::Float)),
+            _ => Ok(Token::Word(name)),
+        }
+    }
+
+    /// Put together a word that goes on after a comment.
+    #[cold]
+    fn join(&mut self, name: Name) -> Result<Name, Error> {
+        let (start, mut end) = (self.start, self.end);
+        let mut joined = None;
+        while self.joins()?.is_some_and(|byte| self.class(byte) == Class::Word) {
+            let from = joined.unwrap_or_else(|| {
+                let from = self.joined.len();
+                self.joined.push_str(&self.source.text[start..end]);
+                from
+            });
+            joined = Some(from);
+            let more = self.at;
+            self.word_end()?;
+            self.joined.push_str(&self.source.text[more..self.end]);
+            end = self.end;
+        }
+        (self.start, self.end) = (start, end);
+        Ok(joined.map_or(name, |from| Name { start: from as u32 | JOINED, end: self.joined.len() as u32 }))
+    }
+
+    /// The number that a word is, if it is one.
+    fn number(&mut self, name: Name) -> Result<Token, Error> {
+        let word = self.name(name);
+        // Eighteen digits always fit.
+        if word.len() <= 18 {
+            let digits = word.bytes().try_fold(0, |n, b| if b.is_ascii_digit() { Some(n * 10 + (b - b'0') as i64) } else { None });
+            if let Some(int) = digits {
+                return Ok(Token::Int(int));
+            }
+        }
+        let int = match word.strip_prefix("0x") {
+            Some(hex) => i64::from_str_radix(hex, 16),
+            None => word.parse(),
+        };
+        if let Ok(int) = int {
+            return Ok(Token::Int(int));
+        }
+        if let Ok(float) = word.parse() {
+            return Ok(Token::Float(float));
+        }
+        // `1e-3` is a word, an operator and a word.
+        if matches!(word.as_bytes().last(), Some(b'e' | b'E')) {
+            if let Some(float) = self.exponent(name)? {
+                return Ok(Token::Float(float));
+            }
+        }
+        Ok(Token::Word(name))
+    }
+
+    /// The number that a word ending in `e` is with a sign and a word after it. If it is none, nothing is
+    /// taken.
+    fn exponent(&mut self, name: Name) -> Result<Option<f64>, Error> {
+        let (start, end) = (self.start, self.end);
+        let before = (self.at, self.stop, self.slots, self.operators.left, self.code.left);
+        // An error in here is one of the first pass, which is the first to be reported.
+        let sign = self.joins()?.filter(|byte| matches!(byte, b'+' | b'-'));
+        if let Some(sign) = sign {
+            self.operator_character(sign)?;
+            if self.joins()?.is_some_and(|byte| self.class(byte) == Class::Word) {
+                self.start = self.at;
+                let exponent = self.name_here()?;
+                let number = format!("{}{}{}", self.name(name), sign as char, self.name(exponent));
+                if let Ok(float) = number.parse() {
+                    self.start = start;
+                    return Ok(Some(float));
+                }
+            }
+        }
+        (self.at, self.stop, self.slots, self.operators.left, self.code.left) = before;
+        (self.start, self.end) = (start, end);
+        Ok(None)
+    }
+
+    /// The error to report for one that was found at the last token, and where it is: the first that
+    /// evalexpr finds, whose passes each read all of the text.
+    #[cold]
+    pub(crate) fn earliest(&mut self, mut error: Error) -> (Error, Span) {
+        let mut span = self.span();
+        loop {
+            // A partial operator is found by the second pass, and so before anything but the lexer's.
+            match self.next() {
+                Ok(Some(_)) => {}
+                Ok(None) => return (error, span),
+                Err(found @ Error::PartialOperator { .. }) => {
+                    if !matches!(error, Error::PartialOperator { .. }) {
+                        (error, span) = (found, self.span());
+                    }
+                }
+                Err(found) => return (found, self.span()),
+            }
+        }
+    }
 }

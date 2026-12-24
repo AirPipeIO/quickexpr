@@ -16,6 +16,9 @@ pub(crate) enum Builtin {
     TypeOf,
     Min,
     Max,
+    /// As evalexpr has them: see [`Compiler::integer_min_max`](crate::Compiler::integer_min_max).
+    IntegerMin,
+    IntegerMax,
     If,
     Contains,
     ContainsAny,

@@ -1,6 +1,8 @@
 /target
 /compare/target
 /compare/latest/target
+/compare/instructions/target
+/compare/others/target
 Cargo.lock
 !/compare/Cargo.lock
 !/compare/latest/Cargo.lock
