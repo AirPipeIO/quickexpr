@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0
+## 0.2.0 (2026-12-24)
 
 Everything that 0.1.0 has works as before. Only the limit for patterns is another one, see below.
 
