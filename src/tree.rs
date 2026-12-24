@@ -11,6 +11,7 @@
 //! The nodes are in one list and refer to each other by index, so nothing here recurses.
 
 use crate::error::{Error, Span};
+use crate::stack::Stack;
 use crate::token::{Binary, Lexer, Name, Text, Token};
 use crate::Compiler;
 
@@ -162,8 +163,8 @@ struct Level {
 struct Builder {
     tree: Tree,
     /// The open brackets, and the lists and chains in each. There is a level for each bracket.
-    open: Vec<u32>,
-    levels: Vec<Level>,
+    open: Stack<u32, 8>,
+    levels: Stack<Level, 8>,
     edge: Vec<Edge>,
 }
 
@@ -286,7 +287,12 @@ impl Tree {
 pub(crate) fn parse(compiler: &Compiler<'_>, lexer: &mut Lexer<'_>) -> Result<(Tree, u32), Error> {
     let size = lexer.source.text.len().min(1 << 12);
     let tree = Tree { nodes: Vec::with_capacity(size / 3 + 4), spans: Vec::new(), locate: compiler.locate_errors, at: Span::NONE };
-    let mut builder = Builder { tree, open: Vec::with_capacity(8), levels: Vec::with_capacity(4), edge: Vec::with_capacity(8) };
+    let mut builder = Builder {
+        tree,
+        open: Stack::new(0),
+        levels: Stack::new(Level { start: 0, value: 0 }),
+        edge: Vec::with_capacity(16),
+    };
     match builder.put(lexer, compiler.square_brackets) {
         Ok(root) => {
             builder.tree.widen(root);
@@ -397,8 +403,8 @@ impl Builder {
             self.place(kind)?;
         }
         self.close_sequences()?;
-        match self.open.as_slice() {
-            [root] => Ok(*root),
+        match *self.open {
+            [root] => Ok(root),
             _ => {
                 if let Some(bracket) = self.open.last().and_then(|group| self.tree.spans.get(*group as usize)) {
                     self.tree.at = *bracket;
