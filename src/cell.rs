@@ -96,7 +96,7 @@ impl Cell {
     }
 
     #[inline(always)]
-    fn is_scalar(self) -> bool {
+    pub(crate) fn is_scalar(self) -> bool {
         self.tag as u8 <= Tag::Empty as u8
     }
 

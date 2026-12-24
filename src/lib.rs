@@ -118,6 +118,7 @@ mod pattern;
 mod program;
 mod run;
 mod settings;
+mod stack;
 mod token;
 mod tree;
 mod value;

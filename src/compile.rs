@@ -6,9 +6,11 @@ use crate::error::{Error, Span};
 use crate::frame::fold;
 use crate::program::{Code, Constants, Extra, Input, Named, Program, Setup, Step, Variable, FEW};
 use crate::settings::unknown;
+use crate::stack::Stack;
 use crate::token::{Binary, Lexer, Name, Piece, Source};
 use crate::tree::{parse, Kind, Tree, Unary};
 use crate::value::Value;
+use crate::values::{spare, Values};
 use crate::{Compiler, Part};
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -111,11 +113,12 @@ struct Lower<'c> {
     names: Table<'c>,
     looked: usize,
     /// What the steps so far leave for later ones, in order.
-    items: Vec<Item>,
+    items: Stack<Item, 16>,
     registers: u32,
-    steps: Vec<Step>,
+    steps: Stack<Step, 16>,
     /// The constants of the steps, and those that wait in `items`.
-    constants: Vec<Value<'static>>,
+    constants: Stack<Cell, 16>,
+    texts: Vec<Value<'static>>,
     /// How many of them are loaded before the first step.
     loaded: usize,
     operands: Vec<u32>,
@@ -126,7 +129,7 @@ struct Lower<'c> {
     /// The variables that are certain to have a value by now, in the order they became it.
     certain: Vec<u32>,
     /// The slots that are loaded before the first step, and how many of them are for no variable.
-    inputs: Vec<Input>,
+    inputs: Stack<Input, 8>,
     slots: u32,
     needs: u32,
     /// Whether any part so far may be skipped.
@@ -164,17 +167,18 @@ pub(crate) fn compile(compiler: &Compiler<'_>, parts: &[Part<'_>]) -> Result<Pro
         any_assigned: false,
         names: Table::default(),
         looked: 0,
-        items: Vec::with_capacity(8),
+        items: Stack::new(Item::Register),
         registers: 0,
-        steps: Vec::new(),
-        constants: Vec::new(),
+        steps: Stack::new(Step { code: Code::Jump, function: Builtin::If, to: 0, a: 0, b: 0 }),
+        constants: Stack::new(Cell::EMPTY),
+        texts: Vec::new(),
         loaded: 0,
         operands: Vec::new(),
         assigned: Table::default(),
         variables: Vec::new(),
         states: Vec::new(),
         certain: Vec::new(),
-        inputs: Vec::new(),
+        inputs: Stack::new(Input { slot: 0, to: 0 }),
         slots: 0,
         needs: 0,
         branched: false,
@@ -211,7 +215,6 @@ pub(crate) fn compile(compiler: &Compiler<'_>, parts: &[Part<'_>]) -> Result<Pro
 
 impl<'c> Lower<'c> {
     fn program(mut self, end: u32) -> Program {
-        let (constants, texts) = split(self.constants);
         // Now the registers of slots and constants have their numbers.
         let written = self.registers.max(1);
         let constant = written + self.slots;
@@ -220,7 +223,7 @@ impl<'c> Lower<'c> {
             INPUT.. => at - INPUT + written,
             at => at,
         };
-        for step in &mut self.steps {
+        for step in self.steps.iter_mut() {
             (step.a, step.b) = (register(step.a), register(step.b));
         }
         self.operands.iter_mut().for_each(|operand| *operand = register(*operand));
@@ -229,11 +232,11 @@ impl<'c> Lower<'c> {
             (named.name, named.value) = (register(named.name), register(named.value));
         }
         Program {
-            steps: self.steps.into(),
+            steps: (*self.steps).into(),
             end: register(end),
-            inputs: self.inputs.into(),
-            constants: ready(constants, constant, self.loaded),
-            texts,
+            inputs: (*self.inputs).into(),
+            constants: ready(&self.constants, constant, self.loaded),
+            texts: self.texts.into(),
             operands: self.operands.into(),
             variables: self.variables.into(),
             needs: self.needs as usize,
@@ -256,7 +259,7 @@ impl<'c> Lower<'c> {
 
     /// Make the steps of the whole tree.
     fn tree(&mut self, tree: &Tree, root: u32) -> Result<(), Error> {
-        let mut path = Vec::with_capacity(16);
+        let mut path = Stack::new(Visit { node: 0, done: 0, next: None });
         path.push(visit(tree, root));
         while let Err(error) = self.walk(tree, &mut path) {
             // What fails in a branch fails only when the evaluation gets there. A name that nothing can
@@ -277,7 +280,7 @@ impl<'c> Lower<'c> {
     }
 
     /// Walk the tree in the order it is evaluated.
-    fn walk(&mut self, tree: &Tree, path: &mut Vec<Visit>) -> Result<(), Error> {
+    fn walk(&mut self, tree: &Tree, path: &mut Stack<Visit, 16>) -> Result<(), Error> {
         while let Some(&Visit { node: at, done, next }) = path.last() {
             let node = &tree[at];
             if done > 0 {
@@ -317,7 +320,7 @@ impl<'c> Lower<'c> {
             // An assignment knows its name.
             if let Some(&Visit { node: outer, done: 1, .. }) = path.last() {
                 if matches!(tree[outer].kind, Kind::Assign(_)) && self.target(node.kind).is_some() {
-                    self.push_constant(Value::Empty);
+                    self.push_cell(Cell::EMPTY);
                     continue;
                 }
             }
@@ -344,7 +347,7 @@ impl<'c> Lower<'c> {
             (Kind::If, 1) => {
                 let (Some(yes), Some(no)) = (kids.next(), kids.next()) else { return Ok(Next::Operand) };
                 if let Some(Item::Constant(test)) = self.items.last() {
-                    let chosen = if self.constants[*test as usize].as_bool()? { yes } else { no };
+                    let chosen = if self.boolean(*test)? { yes } else { no };
                     self.pop();
                     return Ok(Next::Only(chosen));
                 }
@@ -371,7 +374,7 @@ impl<'c> Lower<'c> {
             (Kind::Binary(operator), 1) => {
                 let decides = operator == Binary::OrElse;
                 if let Some(Item::Constant(left)) = self.items.last() {
-                    let decided = self.constants[*left as usize].as_bool()? == decides;
+                    let decided = self.boolean(*left)? == decides;
                     return Ok(if decided { Next::Done } else { Next::Operand });
                 }
                 if !kids.next().is_some_and(|right| self.is_ready(tree, right)) {
@@ -392,6 +395,12 @@ impl<'c> Lower<'c> {
             _ => {}
         }
         Ok(Next::Operand)
+    }
+
+    /// The boolean that a constant is.
+    fn boolean(&self, constant: u32) -> Result<bool, Error> {
+        let values = Values { slots: &[], texts: &self.texts, kept: None };
+        values.get(self.constants[constant as usize], &mut spare()).as_bool()
     }
 
     /// Start a part that is skipped after a look at the last item.
@@ -600,7 +609,17 @@ impl<'c> Lower<'c> {
     }
 
     fn push_constant(&mut self, value: Value<'static>) {
-        self.constants.push(value);
+        let cell = Cell::of(&value, Tag::Constant, self.texts.len());
+        if cell.tag == Tag::Constant {
+            self.texts.push(value);
+        }
+        self.push_cell(cell);
+    }
+
+    /// The same for a number or a boolean.
+    #[inline]
+    fn push_cell(&mut self, cell: Cell) {
+        self.constants.push(cell);
         self.items.push(Item::Constant(self.constants.len() as u32 - 1));
     }
 
@@ -614,9 +633,14 @@ impl<'c> Lower<'c> {
 
     /// Take a constant that no step uses.
     fn take_constant(&mut self, at: u32) -> Value<'static> {
-        match at as usize + 1 == self.constants.len() {
-            true => self.constants.pop().unwrap_or(Value::Empty),
-            false => std::mem::replace(&mut self.constants[at as usize], Value::Empty),
+        let cell = match at as usize + 1 == self.constants.len() {
+            true => self.constants.pop().unwrap_or(Cell::EMPTY),
+            false => std::mem::replace(&mut self.constants[at as usize], Cell::EMPTY),
+        };
+        match cell.scalar() {
+            Some(value) => value,
+            None if cell.bits as usize + 1 == self.texts.len() => self.texts.pop().unwrap_or(Value::Empty),
+            None => std::mem::replace(&mut self.texts[cell.bits as usize], Value::Empty),
         }
     }
 
@@ -657,7 +681,7 @@ impl<'c> Lower<'c> {
     fn work(&mut self, code: Code, function: Builtin, n: usize) -> Result<(), Error> {
         if let Some(value) = self.fold_scalars(code, n) {
             (0..n).for_each(|_| drop(self.pop()));
-            self.push_constant(value);
+            self.push_cell(value);
             return Ok(());
         }
         let folds = !matches!(code, Code::Call | Code::Make | Code::CallTwo) || function.folds();
@@ -733,9 +757,9 @@ impl<'c> Lower<'c> {
 
     /// What an operator gives for the last items, if they are constant numbers or booleans.
     #[inline]
-    fn fold_scalars(&self, code: Code, n: usize) -> Option<Value<'static>> {
+    fn fold_scalars(&self, code: Code, n: usize) -> Option<Cell> {
         let cell = |item: &Item| match item {
-            Item::Constant(at) => Some(Cell::of(&self.constants[*at as usize], Tag::Constant, *at as usize)),
+            Item::Constant(at) => Some(self.constants[*at as usize]),
             _ => None,
         };
         let done = match (code, &self.items[self.items.len() - n..]) {
@@ -744,7 +768,7 @@ impl<'c> Lower<'c> {
             (Code::Not, [a]) => cell::unary(Unary::Not, cell(a)?),
             _ => None,
         };
-        done?.scalar()
+        done.filter(|cell| cell.is_scalar())
     }
 
     /// Do a step now, and leave its value in the place of the last `n` items, which are its operands.
@@ -780,7 +804,9 @@ impl<'c> Lower<'c> {
     #[cfg(feature = "regex")]
     fn pattern(&mut self, function: Builtin, n: usize) -> Option<u32> {
         let Some(Item::Constant(pattern)) = self.items[self.items.len() - n..].get(1) else { return None };
-        match (function, n, &self.constants[*pattern as usize]) {
+        let cell = self.constants[*pattern as usize];
+        let Some(pattern) = self.texts.get(cell.bits as usize).filter(|_| cell.tag == Tag::Constant) else { return None };
+        match (function, n, pattern) {
             (Builtin::RegexMatches, 2, Value::String(pattern)) | (Builtin::RegexReplace, 3, Value::String(pattern)) => {
                 self.patterns.add(pattern)
             }
@@ -824,11 +850,11 @@ impl<'c> Lower<'c> {
             false => Err(Error::MissingOperand { expected: expected as usize, actual: given as usize }),
         };
         match node.kind {
-            Kind::Group if given == 0 => self.push_constant(Value::Empty),
+            Kind::Group if given == 0 => self.push_cell(Cell::EMPTY),
             Kind::Group | Kind::Chain => {}
-            Kind::Int(int) => self.push_constant(Value::Int(int)),
-            Kind::Float(float) => self.push_constant(Value::Float(float)),
-            Kind::Boolean(boolean) => self.push_constant(Value::Boolean(boolean)),
+            Kind::Int(int) => self.push_cell(Cell::int(int)),
+            Kind::Float(float) => self.push_cell(Cell::float(float)),
+            Kind::Boolean(boolean) => self.push_cell(Cell::boolean(boolean)),
             Kind::Text(text) => self.push_constant(self.lexer.source.unescaped(text).into()),
             // An assignment to more than a name: the name is a string then.
             Kind::Write(name) => self.push_constant(self.lexer.name(name).to_string().into()),
@@ -934,7 +960,7 @@ impl<'c> Lower<'c> {
             self.extra.named.push(Named { operator, name, value });
             self.step_with(Code::AssignNamed, self.next(), None, self.extra.named.len() as u32 - 1);
             self.registers = self.registers.max(self.next() + 1);
-            self.push_constant(Value::Empty);
+            self.push_cell(Cell::EMPTY);
             return Ok(());
         };
         self.keep(2, |waits| waits == variable);
@@ -951,7 +977,7 @@ impl<'c> Lower<'c> {
         self.pop();
         self.step(Code::Assign, variable, Some(value), None);
         self.set_certain(variable);
-        self.push_constant(Value::Empty);
+        self.push_cell(Cell::EMPTY);
         Ok(())
     }
 
@@ -973,12 +999,12 @@ impl<'c> Lower<'c> {
 }
 
 /// The constants as an evaluation wants them. The first `loaded` of them have the registers from `first` on.
-fn ready(cells: Vec<Cell>, first: u32, loaded: usize) -> Constants {
+fn ready(cells: &[Cell], first: u32, loaded: usize) -> Constants {
     if first as usize + loaded > FEW || cells.len() > loaded {
         return Constants::Many(cells.into(), loaded);
     }
     let mut registers = Few::new();
-    cells.into_iter().zip(first..).for_each(|(cell, to)| registers.set(to, cell));
+    cells.iter().zip(first..).for_each(|(cell, to)| registers.set(to, *cell));
     Constants::Few(registers)
 }
 
