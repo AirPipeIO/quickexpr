@@ -70,6 +70,9 @@ pub enum Error {
     /// [`strict`](crate::Compiler::strict) compiler; it is an unknown variable otherwise.
     InvalidNumber(Box<str>),
 
+    /// A new name for [`Compiler::rename`](crate::Compiler::rename) that an expression cannot use as one.
+    InvalidName(Box<str>),
+
     /// An operator without all of its operands.
     MissingOperand {
         /// How many it takes.
@@ -299,6 +302,7 @@ impl fmt::Display for Error {
             Error::UnmatchedSquareBracket => f.write_str("Found an unmatched square bracket."),
             Error::NotAssignable => f.write_str("Cannot assign to a member of a list."),
             Error::InvalidNumber(word) => write!(f, "Not a number: {word:?}."),
+            Error::InvalidName(name) => write!(f, "Not a name: {name:?}."),
             Error::MissingOperand { expected, actual } => {
                 write!(f, "An operator expected {expected} arguments, but got {actual}.")
             }

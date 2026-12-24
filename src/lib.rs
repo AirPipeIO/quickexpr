@@ -113,6 +113,7 @@ mod error;
 mod floats;
 mod frame;
 mod function;
+mod identifier;
 mod ops;
 #[cfg(feature = "regex")]
 mod pattern;
@@ -138,7 +139,8 @@ struct Readme;
 pub use compiler::{Compiler, Part};
 pub use convert::{FromValue, ToValue};
 pub use error::{Error, Expected};
-pub use function::Function;
+pub use function::{Function, TypedFunction};
+pub use identifier::{Identifier, Role};
 pub use source::{Source, Store};
 pub use value::{Type, Value};
 pub use variables::Variables;
@@ -215,6 +217,25 @@ impl Expr {
     /// ```
     pub fn new(text: &str) -> Result<Self, Error> {
         Compiler::new().compile(text)
+    }
+
+    /// The text that it was compiled from. The texts of an expression in [`Part`]s are one, without the slots.
+    pub fn text(&self) -> &str {
+        &self.0.text
+    }
+
+    /// The names in the expression, in the order they are written.
+    ///
+    /// ```
+    /// use quickexpr::{Expr, Role};
+    ///
+    /// let expr = Expr::new("vat = 0.2; max(price * (1 + vat), 5)")?;
+    /// let reads = expr.identifiers().into_iter().filter(|identifier| identifier.role == Role::Read);
+    /// assert_eq!(reads.map(|identifier| identifier.name).collect::<Vec<_>>(), ["price", "vat"]);
+    /// # Ok::<(), quickexpr::Error>(())
+    /// ```
+    pub fn identifiers(&self) -> Vec<Identifier> {
+        self.0.identifiers()
     }
 
     /// Evaluate with a value for each slot. The result borrows from the expression and from the

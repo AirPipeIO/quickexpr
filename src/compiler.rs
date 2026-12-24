@@ -23,21 +23,24 @@ pub enum Part<'p> {
 /// |---|---|
 /// | [`names`](Self::names) | names the expression may read |
 /// | [`functions`](Self::functions) | functions written in Rust |
+/// | [`builtins`](Self::builtins) | which functions of the language there are |
 /// | [`read_only`](Self::read_only) | no assignments |
 /// | [`float_division`](Self::float_division) | `1 / 4` is `0.25` |
 /// | [`short_circuit`](Self::short_circuit) | `&&`, `\|\|` and `if` evaluate only what they need |
 /// | [`square_brackets`](Self::square_brackets) | `list[0]`, and lists written `[1, 2]` |
 /// | [`untyped_variables`](Self::untyped_variables) | a variable can change its type |
 /// | [`strict`](Self::strict) | an expression that cannot work is an error when it is compiled |
+/// | [`late_names`](Self::late_names) | names a strict compiler lets pass, for a [`Source`](crate::Source) |
 /// | [`locate_errors`](Self::locate_errors) | errors say where in the text they are |
-/// | [`max_operators`](Self::max_operators), [`max_code_len`](Self::max_code_len), [`max_built_bytes`](Self::max_built_bytes) | the limits |
+/// | [`integer_min_max`](Self::integer_min_max) | `min` and `max` as evalexpr has them |
+/// | [`max_operators`](Self::max_operators), [`max_code_len`](Self::max_code_len), [`max_built_bytes`](Self::max_built_bytes), [`max_held_bytes`](Self::max_held_bytes), [`max_nesting`](Self::max_nesting) | the limits |
 #[derive(Clone, Copy, Debug)]
 pub struct Compiler<'n> {
     pub(crate) names: &'n [&'n str],
     pub(crate) functions: &'n [Function],
     pub(crate) builtins: Option<&'n [&'n str]>,
     pub(crate) read_only: bool,
-    pub(crate) late_names: bool,
+    pub(crate) late_names: &'n [&'n str],
     pub(crate) integer_min_max: bool,
     pub(crate) float_division: bool,
     pub(crate) short_circuit: bool,
@@ -54,12 +57,30 @@ pub struct Compiler<'n> {
 
 impl Default for Compiler<'_> {
     fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<'n> Compiler<'n> {
+    /// No names, and assignments allowed.
+    ///
+    /// All settings can be made in a constant:
+    ///
+    /// ```
+    /// use quickexpr::Compiler;
+    ///
+    /// const RULES: Compiler = Compiler::new().names(&["age", "plan"]).read_only().strict();
+    /// let rule = RULES.compile("age >= 18 && plan == \"pro\"")?;
+    /// assert!(rule.eval_bool(&[30.into(), "pro".into()])?);
+    /// # Ok::<(), quickexpr::Error>(())
+    /// ```
+    pub const fn new() -> Self {
         Self {
             names: &[],
             functions: &[],
             builtins: None,
             read_only: false,
-            late_names: false,
+            late_names: &[],
             integer_min_max: false,
             float_division: false,
             short_circuit: false,
@@ -73,13 +94,6 @@ impl Default for Compiler<'_> {
             max_held_bytes: usize::MAX,
             max_nesting: MAX_NESTING,
         }
-    }
-}
-
-impl<'n> Compiler<'n> {
-    /// No names, and assignments allowed.
-    pub fn new() -> Self {
-        Self::default()
     }
 
     /// Names the expression may read: the first is slot 0, and so on. A name can have dots in it.
@@ -96,7 +110,7 @@ impl<'n> Compiler<'n> {
     /// assert_eq!(total.eval(&[Value::Float(12.5), Value::Int(3)])?, Value::Float(37.5));
     /// # Ok::<(), quickexpr::Error>(())
     /// ```
-    pub fn names(self, names: &'n [&'n str]) -> Self {
+    pub const fn names(self, names: &'n [&'n str]) -> Self {
         Self { names, ..self }
     }
 
@@ -117,8 +131,24 @@ impl<'n> Compiler<'n> {
     /// assert_eq!(error.to_string(), "Error: no such product");
     /// # Ok::<(), quickexpr::Error>(())
     /// ```
-    pub fn functions(self, functions: &'n [Function]) -> Self {
+    pub const fn functions(self, functions: &'n [Function]) -> Self {
         Self { functions, ..self }
+    }
+
+    /// The functions of the language that there are, in place of all of them. A call of another one is a call
+    /// of a function that does not exist, unless [`functions`](Self::functions) or the
+    /// [`Source`](crate::Source) of the evaluation has it.
+    ///
+    /// ```
+    /// use quickexpr::{Compiler, Error};
+    ///
+    /// let compiler = Compiler::new().builtins(&["min", "max"]).strict();
+    /// assert_eq!(compiler.compile("max(1, 2)")?.eval(&[])?, 2.into());
+    /// assert_eq!(compiler.compile("len(\"a\")").unwrap_err(), Error::UnknownFunction("len".into()));
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub const fn builtins(self, names: &'n [&'n str]) -> Self {
+        Self { builtins: Some(names), ..self }
     }
 
     /// Refuse assignments (`a = 1`) when they are evaluated.
@@ -133,7 +163,7 @@ impl<'n> Compiler<'n> {
     /// assert_eq!(rule.eval(&["free".into()]), Err(Error::ReadOnly));
     /// # Ok::<(), Error>(())
     /// ```
-    pub fn read_only(self) -> Self {
+    pub const fn read_only(self) -> Self {
         Self { read_only: true, ..self }
     }
 
@@ -147,7 +177,7 @@ impl<'n> Compiler<'n> {
     /// assert_eq!(Compiler::new().float_division().compile("1 / 16")?.eval(&[])?, Value::Float(0.0625));
     /// # Ok::<(), quickexpr::Error>(())
     /// ```
-    pub fn float_division(self) -> Self {
+    pub const fn float_division(self) -> Self {
         Self { float_division: true, ..self }
     }
 
@@ -165,7 +195,7 @@ impl<'n> Compiler<'n> {
     /// assert_eq!(compiler.short_circuit().compile(text)?.eval_bool(&values), Ok(false));
     /// # Ok::<(), Error>(())
     /// ```
-    pub fn short_circuit(self) -> Self {
+    pub const fn short_circuit(self) -> Self {
         Self { short_circuit: true, ..self }
     }
 
@@ -183,7 +213,7 @@ impl<'n> Compiler<'n> {
     /// assert_eq!(cell.eval(&[rows, Value::Int(0)])?, "Ada".into());
     /// # Ok::<(), quickexpr::Error>(())
     /// ```
-    pub fn square_brackets(self) -> Self {
+    pub const fn square_brackets(self) -> Self {
         Self { square_brackets: true, ..self }
     }
 
@@ -199,7 +229,7 @@ impl<'n> Compiler<'n> {
     /// assert_eq!(Compiler::new().untyped_variables().compile(text)?.eval(&[])?, "n-42".into());
     /// # Ok::<(), quickexpr::Error>(())
     /// ```
-    pub fn untyped_variables(self) -> Self {
+    pub const fn untyped_variables(self) -> Self {
         Self { untyped_variables: true, ..self }
     }
 
@@ -215,8 +245,40 @@ impl<'n> Compiler<'n> {
     /// assert_eq!(compiler.compile("price * 1_000").unwrap_err(), Error::InvalidNumber("1_000".into()));
     /// # Ok::<(), Error>(())
     /// ```
-    pub fn strict(self) -> Self {
+    pub const fn strict(self) -> Self {
         Self { strict: true, ..self }
+    }
+
+    /// Names of variables and functions that a [`strict`](Self::strict) compiler lets pass, because the
+    /// [`Source`](crate::Source) of the evaluation has them. Without `strict` any name is.
+    ///
+    /// ```
+    /// use quickexpr::{Compiler, Error};
+    ///
+    /// let compiler = Compiler::new().late_names(&["price", "qty"]).strict();
+    /// let total = compiler.compile("price * qty")?;
+    /// assert_eq!(total.eval_with(&[("price", 5), ("qty", 3)])?, 15.into());
+    /// assert_eq!(compiler.compile("pirce * qty").unwrap_err(), Error::UnknownVariable("pirce".into()));
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub const fn late_names(self, names: &'n [&'n str]) -> Self {
+        Self { late_names: names, ..self }
+    }
+
+    /// Let the largest and the smallest integer take part in `min` and `max`, as evalexpr does: it starts from
+    /// them and looks for a larger or smaller value. So `max` of nothing but floats below the smallest integer
+    /// gives that integer, and `max(())` does too.
+    ///
+    /// ```
+    /// use quickexpr::{Compiler, Expr, Value};
+    ///
+    /// let text = "max(-1.0e30, -2.0e30)";
+    /// assert_eq!(Expr::new(text)?.eval(&[])?, Value::Float(-1.0e30));
+    /// assert_eq!(Compiler::new().integer_min_max().compile(text)?.eval(&[])?, Value::Int(i64::MIN));
+    /// # Ok::<(), quickexpr::Error>(())
+    /// ```
+    pub const fn integer_min_max(self) -> Self {
+        Self { integer_min_max: true, ..self }
     }
 
     /// Make errors say where in the text they are, as an [`Error::At`]. It costs an evaluation that
@@ -231,7 +293,7 @@ impl<'n> Compiler<'n> {
     /// assert_eq!(&text[error.position().unwrap()], "100 - discount");
     /// # Ok::<(), quickexpr::Error>(())
     /// ```
-    pub fn locate_errors(self) -> Self {
+    pub const fn locate_errors(self) -> Self {
         Self { locate_errors: true, ..self }
     }
 
@@ -249,15 +311,16 @@ impl<'n> Compiler<'n> {
     /// assert_eq!(compiler.compile(&sum)?.eval(&[])?, Value::Int(5_001));
     /// # Ok::<(), Error>(())
     /// ```
-    pub fn max_operators(self, max_operators: usize) -> Self {
+    pub const fn max_operators(self, max_operators: usize) -> Self {
         Self { max_operators, ..self }
     }
 
     /// The most characters an expression may hold outside its strings and comments, in place of
     /// [`MAX_CODE_LEN`]. More than 2^30 is 2^30.
-    pub fn max_code_len(self, max_code_len: usize) -> Self {
+    pub const fn max_code_len(self, max_code_len: usize) -> Self {
         // Steps and values are counted in 32 bits.
-        Self { max_code_len: max_code_len.min(1 << 30), ..self }
+        let most = 1 << 30;
+        Self { max_code_len: if max_code_len < most { max_code_len } else { most }, ..self }
     }
 
     /// The most memory that the strings and lists one evaluation builds may take, in place of
@@ -271,8 +334,36 @@ impl<'n> Compiler<'n> {
     /// assert_eq!(twice.eval(&["x".repeat(501).into()]), Err(Error::TooLarge(1000)));
     /// # Ok::<(), Error>(())
     /// ```
-    pub fn max_built_bytes(self, max_built_bytes: usize) -> Self {
+    pub const fn max_built_bytes(self, max_built_bytes: usize) -> Self {
         Self { max_built_bytes, ..self }
+    }
+
+    /// The most memory that the strings and lists of an evaluation may take at one time, beside what the
+    /// values take that it was given. There is no limit without this, other than
+    /// [`max_built_bytes`](Self::max_built_bytes), which counts everything that is built, also what is gone by
+    /// then.
+    ///
+    /// ```
+    /// use quickexpr::{Compiler, Error};
+    ///
+    /// let compiler = Compiler::new().max_built_bytes(usize::MAX).max_held_bytes(1000);
+    /// let long = "x".repeat(400);
+    /// let lengths = format!("len(\"{long}\" + \"!\") + ").repeat(100) + "0";
+    /// assert_eq!(compiler.compile(&lengths)?.eval(&[])?, 40_100.into());
+    /// assert_eq!(compiler.compile("a = \"0123456789\"; a += a; a += a; a += a; a += a; a += a; a += a; a += a")?.eval(&[]), Err(Error::TooLarge(1000)));
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub const fn max_held_bytes(self, max_held_bytes: usize) -> Self {
+        Self { max_held_bytes, ..self }
+    }
+
+    /// The most lists that an evaluation may put inside each other, in place of
+    /// [`MAX_NESTING`](crate::MAX_NESTING).
+    ///
+    /// An evaluation takes no stack for them, but Rust does when it drops such a [`Value`](crate::Value): about
+    /// 50 bytes for each list inside another in a release build, and 200 in a debug build.
+    pub const fn max_nesting(self, max_nesting: usize) -> Self {
+        Self { max_nesting, ..self }
     }
 
     /// Compile an expression.
