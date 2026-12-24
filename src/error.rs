@@ -1,5 +1,5 @@
-use crate::run::MAX_NESTING;
 use crate::value::{Type, Value};
+use crate::MAX_NESTING;
 use std::fmt;
 use std::ops::Range;
 
@@ -30,8 +30,11 @@ pub enum Error {
     /// The evaluation built more than this many bytes of strings and lists:
     /// [`MAX_BUILT_BYTES`](crate::MAX_BUILT_BYTES), or what the compiler was given.
     TooLarge(usize),
-    /// The evaluation put more than 256 lists inside each other.
+    /// The evaluation put more than 256 lists inside each other, which is [`MAX_NESTING`](crate::MAX_NESTING).
     TooDeep,
+    /// The evaluation put more than this many lists inside each other, which is what the compiler was given
+    /// with [`max_nesting`](crate::Compiler::max_nesting).
+    TooNested(usize),
     /// The expression reads a slot that the evaluation gave no value for. Checked before anything
     /// is evaluated.
     MissingSlot(usize),
@@ -272,7 +275,8 @@ impl fmt::Display for Error {
                 write!(f, "the expression builds more than {} MiB of strings and lists", max >> 20)
             }
             Error::TooLarge(max) => write!(f, "the expression builds more than {max} bytes of strings and lists"),
-            Error::TooDeep => write!(f, "the expression puts more than {MAX_NESTING} lists inside each other"),
+            Error::TooDeep => Error::TooNested(MAX_NESTING).fmt(f),
+            Error::TooNested(max) => write!(f, "the expression puts more than {max} lists inside each other"),
             Error::MissingSlot(slot) => write!(f, "no value was given for slot {slot}"),
             Error::UnmatchedOpening => f.write_str("Found an unmatched opening parenthesis '('."),
             Error::UnmatchedClosing => f.write_str("Found an unmatched closing parenthesis ')'."),

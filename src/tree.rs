@@ -1,14 +1,18 @@
 //! Tokens to a tree, with evalexpr 11.3.1's precedences and its handling of everything irregular,
-//! so an expression means what it means there. The method is evalexpr's: each token is put into
+//! so an expression means what it means there. The rules are evalexpr's: each token is put into
 //! the tree built so far, at the place its precedence gives it, and unfinished brackets and lists
 //! wait on a stack. evalexpr is copyright (c) 2019 Sebastian Schmidt, under the MIT licence (see
 //! `tests/evalexpr_11_3_1/LICENSE`).
 //!
+//! evalexpr looks for that place from the top of the tree each time, down its right-hand edge. Here the
+//! edge is kept as a list, which is looked at from its end: what an operator passes on its way up is no
+//! longer on the edge afterwards, so all of them together take time in proportion to the text.
+//!
 //! The nodes are in one list and refer to each other by index, so nothing here recurses.
 
 use crate::error::{Error, Span};
-use crate::token::{Binary, Piece, Token};
-use crate::value::Value;
+use crate::token::{Binary, Lexer, Name, Text, Token};
+use crate::Compiler;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Unary {
@@ -16,7 +20,7 @@ pub(crate) enum Unary {
     Not,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum Kind {
     /// The whole expression, or what is in a pair of brackets.
     Group,
@@ -27,69 +31,38 @@ pub(crate) enum Kind {
     Tuple,
     /// `1; 2`
     Chain,
-    Call(String),
+    Call(Name),
     /// A call of the caller's function at this place in the compiler's list.
     Custom(u32),
     /// `if` with three operands, of which it evaluates two.
     If,
     /// `a[0]`: the list, and which member.
     Index,
-    Value(Value<'static>),
+    Int(i64),
+    Float(f64),
+    Boolean(bool),
+    Text(Text),
+    /// A string literal with slots in it, and the first of them.
+    Template(Text, u32),
     Slot(u32),
-    Template(Vec<Piece>),
-    Read(String),
+    Read(Name),
     /// The name before an assignment. As a value it is the name itself.
-    Write(String),
+    Write(Name),
 }
 
-#[derive(Debug)]
+/// No node.
+const NONE: u32 = u32::MAX;
+
+/// A node, and those next to it. A node's operands are a list from its first to its last.
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Node {
     pub kind: Kind,
-    pub kids: Kids,
-}
-
-/// A node's operands. Most have one or two, which are kept here and not in a list of their own.
-#[derive(Clone, Debug)]
-pub(crate) enum Kids {
-    Few([usize; 2], u8),
-    Many(Vec<usize>),
-}
-
-impl Node {
-    pub(crate) fn kids(&self) -> &[usize] {
-        match &self.kids {
-            Kids::Few(kids, n) => &kids[..*n as usize],
-            Kids::Many(kids) => kids,
-        }
-    }
-
-    fn push(&mut self, kid: usize) {
-        match &mut self.kids {
-            Kids::Few(kids, n) if *n < 2 => {
-                kids[*n as usize] = kid;
-                *n += 1;
-            }
-            Kids::Few([a, b], _) => self.kids = Kids::Many(vec![*a, *b, kid]),
-            Kids::Many(kids) => kids.push(kid),
-        }
-    }
-
-    fn pop(&mut self) -> Option<usize> {
-        match &mut self.kids {
-            Kids::Few(_, 0) => None,
-            Kids::Few(kids, n) => {
-                *n -= 1;
-                Some(kids[*n as usize])
-            }
-            Kids::Many(kids) => kids.pop(),
-        }
-    }
-}
-
-impl From<[usize; 2]> for Kids {
-    fn from(kids: [usize; 2]) -> Self {
-        Kids::Few(kids, 2)
-    }
+    /// How many operands it has.
+    pub count: u32,
+    first: u32,
+    last: u32,
+    next: u32,
+    before: u32,
 }
 
 /// Which brackets a group is in.
@@ -102,30 +75,50 @@ enum Bracket {
     Index,
 }
 
-/// How tightly a name or a value holds. Nothing goes below it.
-const VALUE: u8 = 200;
+/// How tightly a name, a value or a pair of brackets holds. Nothing goes below it.
+const VALUE: u16 = 400;
+/// A call with its argument in brackets, which is a value only to `[0]` after it.
+const CALLED: u16 = 395;
 
 impl Kind {
-    fn precedence(&self) -> u8 {
+    /// How tightly it holds what is below it.
+    #[inline]
+    fn precedence(self) -> u16 {
         match self {
-            Kind::Index => 195,
-            Kind::Call(_) => 190,
-            Kind::Binary(Binary::Pow) => 120,
-            Kind::Unary(_) => 110,
-            Kind::Binary(Binary::Mul | Binary::Div | Binary::Rem) => 100,
-            Kind::Binary(Binary::Add | Binary::Sub) => 95,
-            Kind::Binary(Binary::And) => 75,
-            Kind::Binary(Binary::Or) => 70,
-            Kind::Binary(_) => 80,
-            Kind::Assign(_) => 50,
-            Kind::Tuple => 40,
+            Kind::Index => 390,
+            Kind::Call(_) => 380,
+            Kind::Binary(Binary::Pow) => 240,
+            Kind::Unary(_) => 220,
+            Kind::Binary(Binary::Mul | Binary::Div | Binary::Rem) => 200,
+            Kind::Binary(Binary::Add | Binary::Sub) => 190,
+            Kind::Binary(Binary::And) => 150,
+            Kind::Binary(Binary::Or) => 140,
+            Kind::Binary(_) => 160,
+            Kind::Assign(Some(_)) => 100,
+            // `a = b = 1` is `a = (b = 1)`, so a little less than what `loosest` says for it. Everything
+            // else of one precedence goes from left to right.
+            Kind::Assign(None) => 99,
+            Kind::Tuple => 80,
             Kind::Chain => 0,
             _ => VALUE,
         }
     }
 
+    /// What holds at least this tightly becomes its operand. The rest gets it as an operand.
+    #[inline]
+    fn loosest(self) -> u16 {
+        match self {
+            // They come before their operand, and so below everything.
+            Kind::Unary(_) | Kind::Call(_) => u16::MAX,
+            Kind::Assign(None) => 100,
+            Kind::Assign(Some(_)) => 99,
+            kind => kind.precedence(),
+        }
+    }
+
     /// How many operands it takes; `None` for any number.
-    fn arity(&self) -> Option<usize> {
+    #[inline]
+    fn arity(self) -> Option<u32> {
         match self {
             Kind::Binary(_) | Kind::Assign(_) | Kind::Index => Some(2),
             Kind::Unary(_) | Kind::Call(_) | Kind::Group => Some(1),
@@ -134,7 +127,7 @@ impl Kind {
         }
     }
 
-    fn is_sequence(&self) -> bool {
+    fn is_sequence(self) -> bool {
         matches!(self, Kind::Tuple | Kind::Chain)
     }
 }
@@ -148,326 +141,547 @@ pub(crate) struct Tree {
     at: Span,
 }
 
-impl std::ops::Index<usize> for Tree {
+/// A node on the right-hand edge of what is in a bracket.
+#[derive(Clone, Copy)]
+struct Edge {
+    node: u32,
+    /// How tightly it holds, or one above it if that holds more tightly.
+    tightest: u16,
+}
+
+/// An open bracket, or the expression.
+#[derive(Clone, Copy)]
+struct Level {
+    /// Where its part of the edge starts: with the bracket itself, or the last member of its list.
+    start: usize,
+    /// The first value on its edge. Past it are the insides of brackets that are closed.
+    value: usize,
+}
+
+/// What is needed only while a tree is built.
+struct Builder {
+    tree: Tree,
+    /// The open brackets, and the lists and chains in each. There is a level for each bracket.
+    open: Vec<u32>,
+    levels: Vec<Level>,
+    edge: Vec<Edge>,
+}
+
+impl std::ops::Index<u32> for Tree {
     type Output = Node;
-    fn index(&self, at: usize) -> &Node {
-        &self.nodes[at]
+    #[inline]
+    fn index(&self, at: u32) -> &Node {
+        &self.nodes[at as usize]
+    }
+}
+
+impl std::ops::IndexMut<u32> for Tree {
+    #[inline]
+    fn index_mut(&mut self, at: u32) -> &mut Node {
+        &mut self.nodes[at as usize]
     }
 }
 
 impl Tree {
-    /// The tree of an expression, and its root. `spans` says where the tokens are, or nothing.
-    pub(crate) fn build(tokens: Vec<Token>, spans: Vec<Span>, square: bool) -> Result<(Self, usize), Error> {
-        let mut tree = Tree { nodes: Vec::new(), spans: Vec::new(), locate: !spans.is_empty(), at: Span::NONE };
-        match tree.put(tokens, &spans, square) {
-            Ok(root) => {
-                tree.widen(root);
-                Ok((tree, root))
-            }
-            Err(e) => Err(tree.at.locate(e)),
-        }
-    }
-
-    /// Put the tokens into the tree one by one. After an error, `at` is where it is.
-    fn put(&mut self, tokens: Vec<Token>, spans: &[Span], square: bool) -> Result<usize, Error> {
-        let tree = self;
-        // One for each token and one for the whole. Lists and chains add a few more.
-        tree.nodes.reserve(tokens.len() + 1);
-        let mut open = vec![tree.group()];
-        // What closes the open brackets, followed only when there is more than one kind.
-        let mut brackets = Vec::new();
-        let mut after_value = false;
-        let count = tokens.len();
-        let mut tokens = tokens.into_iter();
-        while let Some(token) = tokens.next() {
-            if tree.locate {
-                tree.at = spans[count - tokens.len() - 1];
-            }
-            let ends_value = token.ends_value();
-            let node = match token {
-                Token::Open => {
-                    if square {
-                        brackets.push(Bracket::Round);
-                    }
-                    open.push(tree.open());
-                    after_value = ends_value;
-                    continue;
-                }
-                Token::OpenSquare => {
-                    if after_value {
-                        // `a[1]` is an operator between `a` and what is in the brackets.
-                        let index = tree.add(Kind::Index);
-                        tree.place(&mut open, index)?;
-                    }
-                    brackets.push(if after_value { Bracket::Index } else { Bracket::List });
-                    open.push(tree.open());
-                    after_value = ends_value;
-                    continue;
-                }
-                Token::Close => {
-                    if open.len() == 1 || square && brackets.pop() != Some(Bracket::Round) {
-                        return Err(Error::UnmatchedClosing);
-                    }
-                    tree.close(&mut open)?
-                }
-                Token::CloseSquare => {
-                    let bracket = brackets.pop().filter(|bracket| *bracket != Bracket::Round);
-                    let bracket = bracket.ok_or(Error::UnmatchedSquareBracket)?;
-                    let group = tree.close(&mut open)?;
-                    if bracket == Bracket::List {
-                        tree.make_list(group);
-                    }
-                    group
-                }
-                Token::Minus if after_value => tree.add(Kind::Binary(Binary::Sub)),
-                Token::Minus => tree.add(Kind::Unary(Unary::Neg)),
-                Token::Not => tree.add(Kind::Unary(Unary::Not)),
-                Token::Binary(operator) => tree.add(Kind::Binary(operator)),
-                Token::Assign(operator) => tree.add(Kind::Assign(operator)),
-                Token::Comma => tree.add(Kind::Tuple),
-                Token::Semicolon => tree.add(Kind::Chain),
-                Token::Value(value) => tree.add(Kind::Value(value)),
-                Token::Slot(slot) => tree.add(Kind::Slot(slot)),
-                Token::Template(pieces) => tree.add(Kind::Template(pieces)),
-                Token::Word(name) => tree.add(match tokens.as_slice().first() {
-                    Some(Token::Assign(_)) => Kind::Write(name),
-                    Some(next) if next.starts_value() => Kind::Call(name),
-                    _ => Kind::Read(name),
-                }),
-            };
-            after_value = ends_value;
-            tree.place(&mut open, node)?;
-        }
-        tree.close_sequences(&mut open)?;
-        match open.as_slice() {
-            [root] => Ok(*root),
-            _ => {
-                if let Some(bracket) = open.last().and_then(|group| tree.spans.get(*group)) {
-                    tree.at = *bracket;
-                }
-                Err(match brackets.last() {
-                    Some(Bracket::List | Bracket::Index) => Error::UnmatchedSquareBracket,
-                    _ => Error::UnmatchedOpening,
-                })
-            }
-        }
-    }
-
-    /// Put a finished node or an operator after what is there.
-    #[inline]
-    fn place(&mut self, open: &mut Vec<usize>, node: usize) -> Result<(), Error> {
-        let last = open.pop().ok_or(Error::UnmatchedClosing)?;
-        if self[node].kind.is_sequence() {
-            return self.sequence(open, last, node);
-        }
-        // Into the last member of a list, or into the bracket itself.
-        let into = match self[last].kind.is_sequence() {
-            true => *self[last].kids().last().expect("a sequence is made with a member"),
-            false => last,
-        };
-        self.insert(into, node)?;
-        open.push(last);
-        Ok(())
-    }
-
     /// Add a node, whose token is the one that is being put into the tree.
-    pub(crate) fn add(&mut self, kind: Kind) -> usize {
+    #[inline]
+    pub(crate) fn add(&mut self, kind: Kind) -> u32 {
         if self.locate {
             self.spans.push(self.at);
         }
-        self.nodes.push(Node { kind, kids: Kids::Few([0; 2], 0) });
-        self.nodes.len() - 1
+        self.nodes.push(Node { kind, count: 0, first: NONE, last: NONE, next: NONE, before: NONE });
+        self.nodes.len() as u32 - 1
     }
 
     /// Add a node that takes the place of another.
-    pub(crate) fn add_at(&mut self, node: usize, kind: Kind, kids: Kids) -> usize {
+    pub(crate) fn add_at(&mut self, node: u32, kind: Kind) -> u32 {
         self.at = self.span(node);
-        let new = self.add(kind);
-        self.nodes[new].kids = kids;
-        new
-    }
-
-    /// A group that no brackets are written for.
-    fn group(&mut self) -> usize {
-        let group = self.add(Kind::Group);
-        if self.locate {
-            self.spans[group] = Span::NONE;
-        }
-        group
-    }
-
-    /// The group of the bracket that is being put into the tree.
-    fn open(&mut self) -> usize {
-        self.add(Kind::Group)
-    }
-
-    /// The group of the bracket that is closed here.
-    fn close(&mut self, open: &mut Vec<usize>) -> Result<usize, Error> {
-        self.close_sequences(open)?;
-        let group = open.pop().ok_or(Error::UnmatchedClosing)?;
-        if self.locate {
-            self.at = self.spans[group].join(self.at);
-            self.spans[group] = self.at;
-        }
-        Ok(group)
-    }
-
-    /// Make the content of square brackets a list, also when it is one value or none.
-    fn make_list(&mut self, group: usize) {
-        match self[group].kids() {
-            [list] if matches!(self[*list].kind, Kind::Tuple) => {
-                // What follows the last comma may be nothing.
-                let list = *list;
-                if self[list].kids().last().is_some_and(|last| self.is_group(*last) && self[*last].kids().is_empty()) {
-                    self.nodes[list].pop();
-                }
-            }
-            _ => {
-                let list = self.add(Kind::Tuple);
-                self.nodes[list].kids = std::mem::replace(&mut self.nodes[group].kids, Kids::Few([list, 0], 1));
-            }
-        }
+        self.add(kind)
     }
 
     /// Where a node and all below it are.
-    pub(crate) fn span(&self, node: usize) -> Span {
-        self.spans.get(node).copied().unwrap_or(Span::NONE)
+    pub(crate) fn span(&self, node: u32) -> Span {
+        self.spans.get(node as usize).copied().unwrap_or(Span::NONE)
+    }
+
+    pub(crate) fn first(&self, node: u32) -> Option<u32> {
+        Some(self[node].first).filter(|kid| *kid != NONE)
+    }
+
+    /// The operand after this one.
+    pub(crate) fn next(&self, kid: u32) -> Option<u32> {
+        Some(self[kid].next).filter(|kid| *kid != NONE)
+    }
+
+    pub(crate) fn kids(&self, node: u32) -> impl Iterator<Item = u32> + '_ {
+        std::iter::successors(self.first(node), |kid| self.next(*kid))
+    }
+
+    /// The operand, if there is only one.
+    pub(crate) fn only(&self, node: u32) -> Option<u32> {
+        self.first(node).filter(|_| self[node].count == 1)
+    }
+
+    #[inline]
+    fn push(&mut self, node: u32, kid: u32) {
+        let before = self[node].last;
+        match before {
+            NONE => self[node].first = kid,
+            before => self[before].next = kid,
+        }
+        self[kid].before = before;
+        self[node].last = kid;
+        self[node].count += 1;
+    }
+
+    #[inline]
+    fn pop(&mut self, node: u32) -> Option<u32> {
+        let last = Some(self[node].last).filter(|last| *last != NONE)?;
+        let before = std::mem::replace(&mut self[last].before, NONE);
+        match before {
+            NONE => self[node].first = NONE,
+            before => self[before].next = NONE,
+        }
+        self[node].last = before;
+        self[node].count -= 1;
+        Some(last)
+    }
+
+    /// Give a node these operands, which leave what they were in.
+    pub(crate) fn set_kids(&mut self, node: u32, kids: &[u32]) {
+        (self[node].first, self[node].last, self[node].count) = (NONE, NONE, 0);
+        for kid in kids {
+            (self[*kid].next, self[*kid].before) = (NONE, NONE);
+            self.push(node, *kid);
+        }
+    }
+
+    /// Give a node the operands of another, which is not used any more.
+    pub(crate) fn take_kids(&mut self, node: u32, from: u32) {
+        (self[node].first, self[node].last, self[node].count) = (self[from].first, self[from].last, self[from].count);
+    }
+
+    fn is_group(&self, node: u32) -> bool {
+        matches!(self[node].kind, Kind::Group)
     }
 
     /// Make each node's span cover those below it.
-    fn widen(&mut self, root: usize) {
+    fn widen(&mut self, root: u32) {
         if !self.locate {
             return;
         }
-        let mut path = vec![(root, 0)];
-        while let Some((at, done)) = path.last_mut() {
-            if let Some(kid) = self.nodes[*at].kids().get(*done) {
-                *done += 1;
-                path.push((*kid, 0));
-                continue;
-            }
-            let span = self.spans[*at];
-            path.pop();
-            if let Some((parent, _)) = path.last() {
-                self.spans[*parent] = self.spans[*parent].join(span);
-            }
+        let mut below = vec![(root, root)];
+        let mut done = 0;
+        while let Some(&(node, _)) = below.get(done) {
+            below.extend(self.kids(node).map(|kid| (kid, node)));
+            done += 1;
+        }
+        for (node, above) in below.into_iter().rev() {
+            self.spans[above as usize] = self.spans[above as usize].join(self.spans[node as usize]);
         }
     }
+}
 
-    fn is_group(&self, at: usize) -> bool {
-        matches!(self[at].kind, Kind::Group)
-    }
-
-    /// Whether `node` goes below `last`, the last operand of a complete operator, and not above.
-    fn goes_below(&self, last: usize, node: usize) -> bool {
-        let (operand, last, node) = (last, &self[last].kind, &self[node].kind);
-        match node {
-            Kind::Unary(_) | Kind::Call(_) => true,
-            // `a = b = 1` is `a = (b = 1)`. Everything else of one precedence goes left to right.
-            Kind::Assign(None) if matches!(last, Kind::Assign(None)) => true,
-            // `f(x)[0]` is a member of what `f` gives, and `f x[0]` gives `f` a member of `x`.
-            Kind::Index if matches!(last, Kind::Call(_)) => !matches!(self[operand].kids(), [only] if self.is_group(*only)),
-            _ => last.precedence() < node.precedence(),
+/// The tree of an expression, and its root. An error has its place if errors are to have one.
+pub(crate) fn parse(compiler: &Compiler<'_>, lexer: &mut Lexer<'_>) -> Result<(Tree, u32), Error> {
+    let size = lexer.source.text.len().min(1 << 12);
+    let tree = Tree { nodes: Vec::with_capacity(size / 3 + 4), spans: Vec::new(), locate: compiler.locate_errors, at: Span::NONE };
+    let mut builder = Builder { tree, open: Vec::with_capacity(8), levels: Vec::with_capacity(4), edge: Vec::with_capacity(8) };
+    match builder.put(lexer, compiler.square_brackets) {
+        Ok(root) => {
+            builder.tree.widen(root);
+            Ok((builder.tree, root))
+        }
+        Err(found) => {
+            let (error, span) = match found {
+                Found::Lexing(error @ Error::PartialOperator { .. }) => lexer.earliest(error),
+                Found::Lexing(error) => (error, lexer.span()),
+                Found::Building(error) => {
+                    lexer.set_span(builder.tree.at);
+                    lexer.earliest(error)
+                }
+            };
+            Err(compiler.at(span, error))
         }
     }
+}
 
-    /// Put a node where it belongs on the right-hand edge of the tree under `at`.
-    fn insert(&mut self, mut at: usize, node: usize) -> Result<(), Error> {
+/// An error, and which of the two found it.
+enum Found {
+    Lexing(Error),
+    Building(Error),
+}
+
+/// Most errors are of the tree.
+impl From<Error> for Found {
+    fn from(error: Error) -> Self {
+        Found::Building(error)
+    }
+}
+
+impl Builder {
+    /// Put the tokens into the tree one by one.
+    fn put(&mut self, lexer: &mut Lexer<'_>, square: bool) -> Result<u32, Found> {
+        let root = self.group();
+        self.open(root);
+        // What closes the open brackets, followed only when there is more than one kind.
+        let mut brackets = Vec::new();
+        let mut after_value = false;
+        // The token after a name says what the name is.
+        let mut ahead = None;
         loop {
-            match (self[at].kind.arity(), self[at].kids().last()) {
-                (Some(0), _) => return Err(Error::MisplacedValue),
-                (Some(arity), Some(&last)) if arity == self[at].kids().len() => {
-                    if self.goes_below(last, node) {
-                        at = last;
-                        continue;
+            let token = match ahead.take() {
+                Some(ahead) => ahead,
+                None => next(lexer)?,
+            };
+            let Some((token, span)) = token else { break };
+            self.tree.at = span;
+            let kind = match token {
+                Token::Open | Token::OpenSquare => {
+                    let bracket = match token {
+                        Token::Open => Bracket::Round,
+                        _ if after_value => {
+                            // `a[1]` is an operator between `a` and what is in the brackets.
+                            self.place(Kind::Index)?;
+                            Bracket::Index
+                        }
+                        _ => Bracket::List,
+                    };
+                    if square {
+                        brackets.push(bracket);
                     }
-                    if self[node].kind.arity() == Some(0) {
-                        return Err(Error::MisplacedValue);
-                    }
-                    // Brackets take the place of a value only when they are empty.
-                    let full = !self[node].kids().is_empty();
-                    if self.is_group(node) && (self.is_group(at) || self.is_group(last) || full) {
-                        return Err(Error::MissingOperator);
-                    }
-                    if matches!(self[last].kind, Kind::Index) && matches!(self[node].kind, Kind::Assign(_)) {
-                        return Err(Error::NotAssignable);
-                    }
-                    self.nodes[at].pop();
-                    self.nodes[at].push(node);
-                    self.nodes[node].push(last);
-                    return Ok(());
+                    let group = self.tree.add(Kind::Group);
+                    self.open(group);
+                    after_value = false;
+                    continue;
                 }
-                _ => {
-                    self.nodes[at].push(node);
-                    return Ok(());
+                Token::Close | Token::CloseSquare => {
+                    match token {
+                        Token::Close if self.open.len() == 1 || square && brackets.pop() != Some(Bracket::Round) => {
+                            return Err(Error::UnmatchedClosing.into());
+                        }
+                        Token::Close => self.close(false)?,
+                        _ => match brackets.pop() {
+                            None | Some(Bracket::Round) => return Err(Error::UnmatchedSquareBracket.into()),
+                            Some(bracket) => self.close(bracket == Bracket::List)?,
+                        },
+                    }
+                    after_value = true;
+                    continue;
                 }
+                Token::Minus if after_value => Kind::Binary(Binary::Sub),
+                Token::Minus => Kind::Unary(Unary::Neg),
+                Token::Not => Kind::Unary(Unary::Not),
+                Token::Binary(operator) => Kind::Binary(operator),
+                Token::Assign(operator) => Kind::Assign(operator),
+                Token::Comma => Kind::Tuple,
+                Token::Semicolon => Kind::Chain,
+                Token::Int(int) => Kind::Int(int),
+                Token::Float(float) => Kind::Float(float),
+                Token::Boolean(boolean) => Kind::Boolean(boolean),
+                Token::Text(text) => Kind::Text(text),
+                Token::Template(text, first) => Kind::Template(text, first),
+                Token::Slot(slot) => Kind::Slot(slot),
+                Token::Word(name) => {
+                    let next = next(lexer)?;
+                    let kind = match &next {
+                        Some((Token::Assign(_), _)) => Kind::Write(name),
+                        Some((next, _)) if next.starts_value() => Kind::Call(name),
+                        _ => Kind::Read(name),
+                    };
+                    ahead = Some(next);
+                    kind
+                }
+            };
+            after_value = token.ends_value();
+            self.place(kind)?;
+        }
+        self.close_sequences()?;
+        match self.open.as_slice() {
+            [root] => Ok(*root),
+            _ => {
+                if let Some(bracket) = self.open.last().and_then(|group| self.tree.spans.get(*group as usize)) {
+                    self.tree.at = *bracket;
+                }
+                Err(Found::Building(match brackets.last() {
+                    Some(Bracket::List | Bracket::Index) => Error::UnmatchedSquareBracket,
+                    _ => Error::UnmatchedOpening,
+                }))
             }
         }
     }
 
-    /// Start or continue a list or a chain at `last`, which was taken off the end of `open`.
-    fn sequence(&mut self, open: &mut Vec<usize>, last: usize, node: usize) -> Result<(), Error> {
-        match (&self[last].kind, &self[node].kind) {
+    /// Start a bracket, or the expression.
+    fn open(&mut self, group: u32) {
+        self.open.push(group);
+        self.levels.push(Level { start: self.edge.len(), value: usize::MAX });
+        self.edge.push(Edge { node: group, tightest: 0 });
+    }
+
+    /// A group that no brackets are written for.
+    fn group(&mut self) -> u32 {
+        let at = std::mem::replace(&mut self.tree.at, Span::NONE);
+        let group = self.tree.add(Kind::Group);
+        self.tree.at = at;
+        group
+    }
+
+    fn level(&self) -> Result<Level, Error> {
+        self.levels.last().copied().ok_or(Error::UnmatchedClosing)
+    }
+
+    /// Say where the first value on the edge of the innermost bracket is.
+    fn set_value(&mut self, value: usize) {
+        if let Some(level) = self.levels.last_mut() {
+            level.value = value;
+        }
+    }
+
+    /// Add what a token stands for after what is there.
+    #[inline]
+    fn place(&mut self, kind: Kind) -> Result<(), Error> {
+        let node = self.tree.add(kind);
+        match kind.is_sequence() {
+            true => self.sequence(node, kind),
+            false => self.insert(node, kind),
+        }
+    }
+
+    /// Put a node that has no operands yet where it belongs on the edge of the innermost bracket.
+    #[inline]
+    fn insert(&mut self, node: u32, kind: Kind) -> Result<(), Error> {
+        let Level { start, value } = self.level()?;
+        let loosest = kind.loosest();
+        // The first on the edge that holds as tightly as this or more. What is before that never does,
+        // and neither does what is inside a closed bracket matter.
+        let mut place = self.edge.len();
+        if loosest != u16::MAX {
+            place = place.min(value);
+            while place > start + 1 && self.edge[place - 1].tightest >= loosest {
+                place -= 1;
+            }
+        }
+        if place == self.edge.len() {
+            return self.append(node, kind, value);
+        }
+        let (above, last) = (self.edge[place - 1].node, self.edge[place].node);
+        let is_group = matches!(kind, Kind::Group);
+        if kind.arity() == Some(0) {
+            return Err(Error::MisplacedValue);
+        }
+        // Brackets take the place of a value only when they are empty.
+        if is_group && (self.tree.is_group(above) || self.tree.is_group(last)) {
+            return Err(Error::MissingOperator);
+        }
+        if matches!(self.tree[last].kind, Kind::Index) && matches!(kind, Kind::Assign(_)) {
+            return Err(Error::NotAssignable);
+        }
+        self.tree.pop(above);
+        self.tree.push(above, node);
+        self.tree.push(node, last);
+        let entry = Edge { node, tightest: self.edge[place - 1].tightest.max(kind.precedence()) };
+        if is_group {
+            // They are full now, and what is in them stays on the edge.
+            self.edge.insert(place, entry);
+            self.set_value(place);
+            self.mark_call(place - 1);
+        } else {
+            self.edge.truncate(place);
+            self.edge.push(entry);
+            if value >= place {
+                self.set_value(usize::MAX);
+            }
+        }
+        Ok(())
+    }
+
+    /// Put a node at the end of the edge.
+    #[inline]
+    fn append(&mut self, node: u32, kind: Kind, value: usize) -> Result<(), Error> {
+        let end = self.edge.len();
+        let last = self.edge[end - 1];
+        let arity = self.tree[last.node].kind.arity();
+        if arity == Some(0) {
+            return Err(Error::MisplacedValue);
+        }
+        self.tree.push(last.node, node);
+        // A node takes everything until it is full, and a list always does.
+        if arity != Some(self.tree[last.node].count) {
+            return Ok(());
+        }
+        let precedence = kind.precedence();
+        self.edge.push(Edge { node, tightest: last.tightest.max(precedence) });
+        if precedence == VALUE {
+            self.set_value(value.min(end));
+            if let Kind::Group = kind {
+                self.mark_call(end - 1);
+            }
+        }
+        Ok(())
+    }
+
+    /// `f(x)[0]` is a member of what `f` gives, and `f x[0]` gives `f` a member of `x`.
+    fn mark_call(&mut self, place: usize) {
+        let entry = &mut self.edge[place];
+        if let Kind::Call(_) = self.tree[entry.node].kind {
+            entry.tightest = entry.tightest.max(CALLED);
+        }
+    }
+
+    /// Close the innermost bracket and put it in the one around it. With `list` what is in it becomes a
+    /// list, also when it is one value or none.
+    fn close(&mut self, list: bool) -> Result<(), Error> {
+        self.close_sequences()?;
+        let start = self.level()?.start;
+        self.levels.pop();
+        let group = self.open.pop().ok_or(Error::UnmatchedClosing)?;
+        if self.tree.locate {
+            self.tree.at = self.tree.spans[group as usize].join(self.tree.at);
+            self.tree.spans[group as usize] = self.tree.at;
+        }
+        if list {
+            self.make_list(group, start);
+        }
+        if self.tree[group].count == 0 {
+            self.edge.truncate(start);
+            return self.insert(group, Kind::Group);
+        }
+        if self.level()?.value != usize::MAX {
+            return Err(Error::MissingOperator);
+        }
+        let above = self.edge[start - 1].node;
+        self.tree.push(above, group);
+        if self.tree[above].kind.arity() != Some(self.tree[above].count) {
+            self.edge.truncate(start);
+            return Ok(());
+        }
+        // What is in it is on the edge already.
+        self.edge[start].tightest = VALUE;
+        self.set_value(start);
+        self.mark_call(start - 1);
+        Ok(())
+    }
+
+    fn make_list(&mut self, group: u32, start: usize) {
+        let list = match self.tree.only(group) {
+            Some(list) if matches!(self.tree[list].kind, Kind::Tuple) => {
+                // What follows the last comma may be nothing.
+                let last = self.tree[list].last;
+                if last != NONE && self.tree.is_group(last) && self.tree[last].count == 0 {
+                    self.tree.pop(list);
+                }
+                list
+            }
+            _ => {
+                let list = self.tree.add(Kind::Tuple);
+                self.tree.take_kids(list, group);
+                self.tree.set_kids(group, &[list]);
+                list
+            }
+        };
+        self.edge.truncate(start + 1);
+        self.edge.push(Edge { node: list, tightest: 0 });
+    }
+
+    /// Start or continue a list or a chain.
+    fn sequence(&mut self, node: u32, kind: Kind) -> Result<(), Error> {
+        let last = self.open.pop().ok_or(Error::UnmatchedClosing)?;
+        let mut member = match (self.tree[last].kind, kind) {
             (Kind::Tuple, Kind::Tuple) | (Kind::Chain, Kind::Chain) => {
                 let next = self.group();
-                self.nodes[last].push(next);
-                open.push(last);
+                self.tree.push(last, next);
+                self.open.push(last);
+                next
             }
             (Kind::Group, _) => {
                 let outer = self.group();
                 // The brackets are around the whole list, not around its first member.
-                if self.locate {
-                    self.spans.swap(outer, last);
+                if self.tree.locate {
+                    self.tree.spans.swap(outer as usize, last as usize);
                 }
                 let next = self.group();
-                self.nodes[node].push(last);
-                self.nodes[node].push(next);
-                open.push(outer);
-                open.push(node);
+                self.tree.push(node, last);
+                self.tree.push(node, next);
+                self.open.extend([outer, node]);
+                next
             }
             // A list inside a chain starts with the chain's last member.
             (Kind::Chain, _) => {
-                let member = self.nodes[last].pop().expect("a sequence is made with a member");
+                let member = self.tree.pop(last);
                 let next = self.group();
-                self.nodes[node].push(member);
-                self.nodes[node].push(next);
-                open.extend([last, node]);
+                self.tree.set_kids(node, member.as_slice());
+                self.tree.push(node, next);
+                self.open.extend([last, node]);
+                next
             }
             // A `;` after a list closes everything down to the chain the list is in.
             _ => {
                 let mut closed = last;
                 loop {
-                    match open.pop() {
-                        Some(outer) if matches!(self[outer].kind, Kind::Chain) => {
-                            open.push(outer);
+                    let outer = self.open.pop().ok_or(Error::UnmatchedClosing)?;
+                    match self.tree[outer].kind {
+                        Kind::Chain => {
+                            self.open.push(outer);
                             break;
                         }
-                        Some(outer) => {
-                            self.nodes[outer].push(closed);
-                            closed = outer;
-                        }
-                        None => return Err(Error::UnmatchedClosing),
+                        Kind::Group => drop(self.levels.pop()),
+                        _ => {}
                     }
+                    self.tree.push(outer, closed);
+                    closed = outer;
                 }
-                self.nodes[node].push(closed);
-                open.push(node);
+                self.tree.push(node, closed);
+                self.open.push(node);
+                closed
             }
+        };
+        // What comes next goes into the last member.
+        let start = self.level()?.start;
+        self.set_value(usize::MAX);
+        self.edge.truncate(start);
+        let mut tightest = 0;
+        loop {
+            self.edge.push(Edge { node: member, tightest });
+            let Node { kind, count, last, .. } = self.tree[member];
+            if count == 0 || kind.arity() != Some(count) {
+                return Ok(());
+            }
+            member = last;
+            tightest = tightest.max(self.tree[member].kind.precedence());
+            if tightest == VALUE && self.level()?.value == usize::MAX {
+                self.set_value(self.edge.len());
+            }
+        }
+    }
+
+    /// Close the lists and chains of the innermost bracket.
+    fn close_sequences(&mut self) -> Result<(), Error> {
+        let sequence = self.open.pop().ok_or(Error::UnmatchedClosing)?;
+        let mut closed = sequence;
+        while !self.tree.is_group(closed) {
+            let outer = self.open.pop().ok_or(Error::UnmatchedClosing)?;
+            self.tree.push(outer, closed);
+            closed = outer;
+        }
+        if self.tree[closed].count > 1 {
+            return Err(Error::MissingOperator);
+        }
+        self.open.push(closed);
+        if closed != sequence {
+            let start = self.level()?.start;
+            self.edge.truncate(start);
+            let list = self.tree[closed].last;
+            self.edge.extend([Edge { node: closed, tightest: 0 }, Edge { node: list, tightest: 0 }]);
         }
         Ok(())
     }
+}
 
-    /// Close the lists and chains at the end of `open`, down to the bracket they are in.
-    fn close_sequences(&mut self, open: &mut Vec<usize>) -> Result<(), Error> {
-        let mut closed = open.pop().ok_or(Error::UnmatchedClosing)?;
-        while !self.is_group(closed) {
-            let outer = open.pop().ok_or(Error::UnmatchedClosing)?;
-            self.nodes[outer].push(closed);
-            closed = outer;
-        }
-        if self[closed].kids().len() > 1 {
-            return Err(Error::MissingOperator);
-        }
-        open.push(closed);
-        Ok(())
+#[inline]
+fn next(lexer: &mut Lexer<'_>) -> Result<Option<(Token, Span)>, Found> {
+    match lexer.next() {
+        Ok(Some(token)) => Ok(Some((token, lexer.span()))),
+        Ok(None) => Ok(None),
+        Err(error) => Err(Found::Lexing(error)),
     }
 }

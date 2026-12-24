@@ -14,7 +14,7 @@ use std::fmt;
 /// assert_eq!(Value::from(3).as_number(), Ok(3.0));
 /// assert_eq!(Value::Tuple(vec![1.into(), "a".into()]).to_string(), "(1, \"a\")");
 /// ```
-#[derive(Clone, Debug, PartialEq)]
+#[derive(PartialEq)]
 pub enum Value<'a> {
     /// Text.
     String(Cow<'a, str>),
@@ -146,11 +146,25 @@ impl<'a> Value<'a> {
     pub fn into_owned(self) -> Value<'static> {
         match self {
             Value::String(s) => Value::String(Cow::Owned(s.into_owned())),
-            Value::Float(f) => Value::Float(f),
-            Value::Int(i) => Value::Int(i),
-            Value::Boolean(b) => Value::Boolean(b),
-            Value::Tuple(t) => Value::Tuple(t.into_iter().map(Value::into_owned).collect()),
-            Value::Empty => Value::Empty,
+            Value::Tuple(t) if !has_list(&t) => Value::Tuple(t.into_iter().map(Value::into_owned).collect()),
+            Value::Tuple(t) => {
+                let mut open = vec![(t.into_iter(), Vec::new())];
+                loop {
+                    let Some((rest, made)) = open.last_mut() else { return Value::Empty };
+                    match rest.next() {
+                        Some(Value::Tuple(inner)) if has_list(&inner) => open.push((inner.into_iter(), Vec::new())),
+                        Some(value) => made.push(value.into_owned()),
+                        None => {
+                            let made = open.pop().map_or(Value::Empty, |(_, made)| Value::Tuple(made));
+                            match open.last_mut() {
+                                Some((_, outer)) => outer.push(made),
+                                None => return made,
+                            }
+                        }
+                    }
+                }
+            }
+            v => v.scalar(),
         }
     }
 
@@ -159,20 +173,53 @@ impl<'a> Value<'a> {
     pub(crate) fn borrowed(&'a self) -> Value<'a> {
         match self {
             Value::String(s) => Value::String(Cow::Borrowed(s)),
+            Value::Tuple(t) => copy(t, |value| value.borrowed()),
+            v => v.scalar(),
+        }
+    }
+
+    /// The same value, if it is no string and no list.
+    #[inline]
+    fn scalar(&self) -> Value<'static> {
+        match self {
             Value::Float(f) => Value::Float(*f),
             Value::Int(i) => Value::Int(*i),
             Value::Boolean(b) => Value::Boolean(*b),
-            Value::Tuple(t) => Value::Tuple(t.iter().map(Value::borrowed).collect()),
-            Value::Empty => Value::Empty,
+            _ => Value::Empty,
         }
     }
 
     /// The bytes a clone of this value allocates.
+    #[inline]
     pub(crate) fn clone_size(&self) -> usize {
         match self {
             Value::String(Cow::Owned(s)) => s.len(),
-            Value::Tuple(t) => t.iter().fold(std::mem::size_of_val(t.as_slice()), |n, v| n.saturating_add(v.clone_size())),
+            Value::Tuple(t) => list_size(t, |s| if let Cow::Owned(s) = s { s.len() } else { 0 }),
             _ => 0,
+        }
+    }
+
+    /// The bytes this value takes with all that it borrows.
+    #[inline]
+    pub(crate) fn size(&self) -> usize {
+        match self {
+            Value::String(s) => s.len(),
+            Value::Tuple(t) => list_size(t, |s| s.len()),
+            _ => 0,
+        }
+    }
+
+    /// Whether two values are of the same type and the same. This is `==`, but does not recurse.
+    #[inline]
+    pub(crate) fn is(&self, other: &Value<'_>) -> bool {
+        match (self, other) {
+            (Value::String(l), Value::String(r)) => l == r,
+            (Value::Float(l), Value::Float(r)) => l == r,
+            (Value::Int(l), Value::Int(r)) => l == r,
+            (Value::Boolean(l), Value::Boolean(r)) => l == r,
+            (Value::Empty, Value::Empty) => true,
+            (Value::Tuple(l), Value::Tuple(r)) => are(l, r),
+            _ => false,
         }
     }
 
@@ -185,6 +232,140 @@ impl<'a> Value<'a> {
     }
 }
 
+/// Whether any value of a list is a list. What follows does not recurse, since that would take stack for each
+/// list inside another. There is a way without memory of its own for lists that have none.
+fn has_list(list: &[Value<'_>]) -> bool {
+    list.iter().any(|value| matches!(value, Value::Tuple(_)))
+}
+
+/// A copy of a list, its values made by `copy_one`, which is only given lists that have none in them.
+fn copy<'v, 's, 'b>(list: &'v [Value<'s>], copy_one: impl Fn(&'v Value<'s>) -> Value<'b>) -> Value<'b> {
+    if !has_list(list) {
+        return Value::Tuple(list.iter().map(copy_one).collect());
+    }
+    let mut open = vec![(list.iter(), Vec::with_capacity(list.len()))];
+    loop {
+        let Some((rest, made)) = open.last_mut() else { return Value::Empty };
+        match rest.next() {
+            Some(Value::Tuple(inner)) if has_list(inner) => open.push((inner.iter(), Vec::with_capacity(inner.len()))),
+            Some(value) => made.push(copy_one(value)),
+            None => {
+                let made = open.pop().map_or(Value::Empty, |(_, made)| Value::Tuple(made));
+                match open.last_mut() {
+                    Some((_, outer)) => outer.push(made),
+                    None => return made,
+                }
+            }
+        }
+    }
+}
+
+fn list_size(list: &[Value<'_>], text: impl Fn(&Cow<'_, str>) -> usize) -> usize {
+    let mut size = std::mem::size_of_val(list);
+    let mut open = Vec::new();
+    let mut rest = list.iter();
+    loop {
+        match rest.next() {
+            Some(Value::String(s)) => size = size.saturating_add(text(s)),
+            Some(Value::Tuple(inner)) => {
+                size = size.saturating_add(std::mem::size_of_val(inner.as_slice()));
+                open.push(std::mem::replace(&mut rest, inner.iter()));
+            }
+            Some(_) => {}
+            None => match open.pop() {
+                Some(outer) => rest = outer,
+                None => return size,
+            },
+        }
+    }
+}
+
+/// Whether two lists have the same values.
+fn are(l: &[Value<'_>], r: &[Value<'_>]) -> bool {
+    if l.len() != r.len() {
+        return false;
+    }
+    let mut open = Vec::new();
+    let mut rest = l.iter().zip(r);
+    loop {
+        match rest.next() {
+            Some((Value::Tuple(l), Value::Tuple(r))) => {
+                if l.len() != r.len() {
+                    return false;
+                }
+                open.push(std::mem::replace(&mut rest, l.iter().zip(r)));
+            }
+            Some((l, r)) if l.is(r) => {}
+            Some(_) => return false,
+            None => match open.pop() {
+                Some(outer) => rest = outer,
+                None => return true,
+            },
+        }
+    }
+}
+
+/// Whether a list with these values puts more than `most` lists inside each other.
+pub(crate) fn nests(values: &[Value<'_>], most: usize) -> bool {
+    if most == 0 || !has_list(values) {
+        return most == 0;
+    }
+    // The lists that are looked into, one inside the other.
+    let mut lists = vec![values.iter()];
+    while let Some(list) = lists.last_mut() {
+        match list.find(|value| matches!(value, Value::Tuple(_))) {
+            Some(Value::Tuple(inner)) if lists.len() < most => lists.push(inner.iter()),
+            Some(_) => return true,
+            None => drop(lists.pop()),
+        }
+    }
+    false
+}
+
+/// Write a list and those in it.
+fn write_list<'v>(
+    f: &mut fmt::Formatter<'_>,
+    list: &'v [Value<'v>],
+    [open, close]: [&str; 2],
+    one: impl Fn(&Value<'v>, &mut fmt::Formatter<'_>) -> fmt::Result,
+) -> fmt::Result {
+    f.write_str(open)?;
+    let mut lists = Vec::new();
+    let (mut rest, mut first) = (list.iter(), true);
+    loop {
+        let Some(value) = rest.next() else {
+            f.write_str(close)?;
+            match lists.pop() {
+                Some(outer) => (rest, first) = (outer, false),
+                None => return Ok(()),
+            }
+            continue;
+        };
+        if !std::mem::replace(&mut first, false) {
+            f.write_str(", ")?;
+        }
+        match value {
+            Value::Tuple(inner) => {
+                f.write_str(open)?;
+                lists.push(std::mem::replace(&mut rest, inner.iter()));
+                first = true;
+            }
+            value => one(value, f)?,
+        }
+    }
+}
+
+impl Clone for Value<'_> {
+    #[inline]
+    fn clone(&self) -> Self {
+        match self {
+            Value::String(s) => Value::String(s.clone()),
+            Value::Tuple(t) => copy(t, Value::clone),
+            v => v.scalar(),
+        }
+    }
+}
+
 /// As the language writes values, except that quotes inside a string are not escaped.
 impl fmt::Display for Value<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -193,17 +374,25 @@ impl fmt::Display for Value<'_> {
             Value::Float(v) => write!(f, "{v}"),
             Value::Int(v) => write!(f, "{v}"),
             Value::Boolean(v) => write!(f, "{v}"),
-            Value::Tuple(t) => {
-                f.write_str("(")?;
-                for (i, v) in t.iter().enumerate() {
-                    if i > 0 {
-                        f.write_str(", ")?;
-                    }
-                    write!(f, "{v}")?;
-                }
-                f.write_str(")")
-            }
+            Value::Tuple(t) => write_list(f, t, ["(", ")"], |value, f| write!(f, "{value}")),
             Value::Empty => f.write_str("()"),
+        }
+    }
+}
+
+/// As it is written in Rust. Of many lists inside each other, `{:#?}` puts no more than some on lines of their
+/// own.
+impl fmt::Debug for Value<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const SOME: usize = 32;
+        match self {
+            Value::String(v) => f.debug_tuple("String").field(v).finish(),
+            Value::Float(v) => f.debug_tuple("Float").field(v).finish(),
+            Value::Int(v) => f.debug_tuple("Int").field(v).finish(),
+            Value::Boolean(v) => f.debug_tuple("Boolean").field(v).finish(),
+            Value::Tuple(t) if nests(t, SOME) => write_list(f, t, ["Tuple([", "])"], |value, f| write!(f, "{value:?}")),
+            Value::Tuple(t) => f.debug_tuple("Tuple").field(t).finish(),
+            Value::Empty => f.write_str("Empty"),
         }
     }
 }

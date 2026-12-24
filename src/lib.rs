@@ -143,6 +143,10 @@ pub const MAX_CODE_LEN: usize = 4096;
 /// count. With the `regex` feature, patterns that are compiled during the evaluation do.
 pub const MAX_BUILT_BYTES: usize = 64 << 20;
 
+/// Most lists that an evaluation may put inside each other, unless
+/// [`Compiler::max_nesting`] says otherwise.
+pub const MAX_NESTING: usize = 256;
+
 /// A compiled expression. Evaluating one changes nothing in it, so threads can share it.
 ///
 /// Parts of the expression made only of constants were worked out when it was compiled.
@@ -167,7 +171,7 @@ impl Expr {
     /// Values past the last slot are ignored, and a slot without one is an [`Error::MissingSlot`].
     #[inline]
     pub fn eval<'a>(&'a self, slots: &'a [Value<'a>]) -> Result<Value<'a>, Error> {
-        self.0.run(slots)
+        self.0.run(slots, run::Nobody)
     }
     /// Evaluate to a boolean; anything else is an error.
     #[inline]

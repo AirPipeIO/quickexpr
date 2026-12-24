@@ -1,0 +1,22 @@
+[package]
+name = "others"
+version = "0.0.0"
+edition = "2021"
+[workspace]
+[dependencies]
+quickexpr = { path = "../.." }
+evalexpr = "=11.3.1"
+fasteval = { version = "0.2", features = ["unsafe-vars"] }
+meval = "0.2"
+exmex = "0.22"
+rhai = "1"
+cel = "0"
+zen-expression = "2"
+serde_json = "1"
+[features]
+count = []
+
+[profile.release]
+debug = 1
+lto = true
+codegen-units = 1

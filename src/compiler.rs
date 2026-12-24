@@ -1,6 +1,6 @@
 use crate::error::{Error, Span};
 use crate::function::Function;
-use crate::{compile, Expr, MAX_BUILT_BYTES, MAX_CODE_LEN, MAX_OPERATORS};
+use crate::{compile, Expr, MAX_BUILT_BYTES, MAX_CODE_LEN, MAX_NESTING, MAX_OPERATORS};
 
 /// A piece of an expression, for a caller that already knows where its values go.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -35,7 +35,10 @@ pub enum Part<'p> {
 pub struct Compiler<'n> {
     pub(crate) names: &'n [&'n str],
     pub(crate) functions: &'n [Function],
+    pub(crate) builtins: Option<&'n [&'n str]>,
     pub(crate) read_only: bool,
+    pub(crate) late_names: bool,
+    pub(crate) integer_min_max: bool,
     pub(crate) float_division: bool,
     pub(crate) short_circuit: bool,
     pub(crate) square_brackets: bool,
@@ -45,6 +48,8 @@ pub struct Compiler<'n> {
     pub(crate) max_operators: usize,
     pub(crate) max_code_len: usize,
     pub(crate) max_built_bytes: usize,
+    pub(crate) max_held_bytes: usize,
+    pub(crate) max_nesting: usize,
 }
 
 impl Default for Compiler<'_> {
@@ -52,7 +57,10 @@ impl Default for Compiler<'_> {
         Self {
             names: &[],
             functions: &[],
+            builtins: None,
             read_only: false,
+            late_names: false,
+            integer_min_max: false,
             float_division: false,
             short_circuit: false,
             square_brackets: false,
@@ -62,6 +70,8 @@ impl Default for Compiler<'_> {
             max_operators: MAX_OPERATORS,
             max_code_len: MAX_CODE_LEN,
             max_built_bytes: MAX_BUILT_BYTES,
+            max_held_bytes: usize::MAX,
+            max_nesting: MAX_NESTING,
         }
     }
 }

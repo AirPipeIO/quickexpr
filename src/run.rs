@@ -9,7 +9,8 @@ use crate::function::Function;
 use crate::pattern;
 use crate::token::Binary;
 use crate::tree::Unary;
-use crate::value::{Type, Value};
+use crate::value::{nests, Type, Value};
+use crate::MAX_NESTING;
 use std::borrow::Cow;
 use std::cmp::Ordering;
 
@@ -40,6 +41,10 @@ pub(crate) enum Work {
     Pattern(u32, Many),
     /// A call of the caller's function at this place in [`Extra::functions`].
     Custom(u32, Operand),
+    /// A call of a function that the evaluation's caller may have, by its name in [`Extra::late`].
+    Late(u32, Operand),
+    /// The value that the evaluation's caller has for a name in [`Extra::late`].
+    Read(u32),
     Tuple(Many),
     /// The pieces of a string with slots in it.
     Join(Many),
@@ -83,31 +88,92 @@ pub(crate) struct Variable {
     pub given: bool,
 }
 
+/// A name that only an evaluation can know.
+#[derive(Clone, Debug)]
+pub(crate) struct Late {
+    pub name: Box<str>,
+}
+
 /// What few expressions have.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Extra {
     /// The caller's functions, one for each call.
     pub functions: Vec<Function>,
+    /// The names that are looked up at each evaluation, one for each time that they are.
+    pub late: Vec<Late>,
     /// The errors of parts that always fail.
     pub failures: Vec<Error>,
     /// Where each step is in the text and then the end, if errors are to say it.
     pub spans: Vec<Span>,
+    /// The regular expressions that are part of the expression.
+    #[cfg(feature = "regex")]
+    pub patterns: Vec<regex::Regex>,
+}
+
+impl Extra {
+    pub(crate) fn is_empty(&self) -> bool {
+        #[cfg(feature = "regex")]
+        if !self.patterns.is_empty() {
+            return false;
+        }
+        self.functions.is_empty() && self.late.is_empty() && self.failures.is_empty() && self.spans.is_empty()
+    }
 }
 
 /// What an evaluation needs besides the steps and their operands.
 #[derive(Clone, Debug)]
 pub(crate) struct Setup {
-    /// The most bytes of strings and lists that it may build.
+    /// The most bytes of strings and lists that it may build in all.
     pub max_built: usize,
+    /// The most of them that there may be at one time, beside what the values given take.
+    pub max_held: usize,
+    /// The most lists inside each other.
+    pub max_nesting: usize,
     /// Whether an assignment can change a variable's type.
     pub untyped: bool,
-    /// Whether the expression has enough lists, or calls functions that may make them, to put more than
-    /// [`MAX_NESTING`] inside each other.
+    /// Whether the expression has enough lists, or gets values from others that may have them, to put more
+    /// than `max_nesting` inside each other.
     pub deep: bool,
     pub extra: Option<Box<Extra>>,
-    /// The regular expressions that are part of the expression.
-    #[cfg(feature = "regex")]
-    pub patterns: Box<[regex::Regex]>,
+}
+
+/// The slots that are read, in the order they are read.
+#[derive(Clone, Debug)]
+pub(crate) enum Slots {
+    Few([u32; Slots::FEW], u8),
+    Many(Vec<u32>),
+}
+
+impl Default for Slots {
+    fn default() -> Self {
+        Slots::Few([0; Slots::FEW], 0)
+    }
+}
+
+impl Slots {
+    const FEW: usize = 6;
+
+    pub(crate) fn push(&mut self, slot: u32) {
+        match self {
+            Slots::Few(few, n) if (*n as usize) < Self::FEW => {
+                few[*n as usize] = slot;
+                *n += 1;
+            }
+            Slots::Few(few, _) => {
+                let mut many = few.to_vec();
+                many.push(slot);
+                *self = Slots::Many(many);
+            }
+            Slots::Many(many) => many.push(slot),
+        }
+    }
+
+    pub(crate) fn as_slice(&self) -> &[u32] {
+        match self {
+            Slots::Few(few, n) => &few[..*n as usize],
+            Slots::Many(many) => many,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -117,45 +183,72 @@ pub(crate) struct Program {
     pub constants: Box<[Value<'static>]>,
     pub operands: Box<[Operand]>,
     pub variables: Box<[Variable]>,
-    /// The slots that are read, in the order they are read.
-    pub slots: Box<[u32]>,
+    pub slots: Slots,
     /// How many slots an evaluation must give.
     pub needs: usize,
     pub registers: usize,
     pub setup: Setup,
 }
 
-/// Most lists inside each other. To copy, compare or drop a list goes into the lists in it, so this
-/// bounds the stack. The most measured is 2.1 KiB for each list, by [`Value::into_owned`] in a debug build on
-/// Windows, where the main thread has 1 MiB. Release builds take a quarter of that or less.
-pub(crate) const MAX_NESTING: usize = 256;
-
 /// Programs that need no more registers than this keep them on the stack.
 const FEW: usize = 4;
 const SOME: usize = 16;
 
+/// What an evaluation asks its caller for.
+pub(crate) trait Host<'a> {
+    /// Whether it keeps what is assigned. If not, that is gone when the evaluation ends.
+    const KEEPS: bool;
+    /// The value of a variable.
+    fn get(&mut self, name: &str) -> Result<Option<Value<'a>>, Error>;
+    /// The type of a variable, and the bytes that its value takes. Only of one that keeps.
+    fn look(&mut self, name: &str) -> Result<Option<(Type, usize)>, Error>;
+    /// Give a variable a value. Only of one that keeps.
+    fn set(&mut self, name: &str, value: Value<'static>) -> Result<(), Error>;
+    /// Call a function, if there is one of this name.
+    fn call(&mut self, name: &str, argument: &Value<'_>) -> Option<Result<Value<'a>, Error>>;
+}
+
+/// The host of an evaluation that has all of its values in slots.
+pub(crate) struct Nobody;
+
+impl<'a> Host<'a> for Nobody {
+    const KEEPS: bool = false;
+    fn get(&mut self, _: &str) -> Result<Option<Value<'a>>, Error> {
+        Ok(None)
+    }
+    fn look(&mut self, _: &str) -> Result<Option<(Type, usize)>, Error> {
+        Ok(None)
+    }
+    fn set(&mut self, _: &str, _: Value<'static>) -> Result<(), Error> {
+        Ok(())
+    }
+    fn call(&mut self, _: &str, _: &Value<'_>) -> Option<Result<Value<'a>, Error>> {
+        None
+    }
+}
+
 impl Program {
     #[inline]
-    pub(crate) fn run<'a>(&'a self, slots: &'a [Value<'a>]) -> Result<Value<'a>, Error> {
+    pub(crate) fn run<'a>(&'a self, slots: &'a [Value<'a>], host: impl Host<'a>) -> Result<Value<'a>, Error> {
         if slots.len() < self.needs {
             return Err(self.missing(slots.len()));
         }
         const { assert!(FEW < SOME) };
         match self.registers {
-            0 => self.run_with(slots, &mut []),
-            1..=FEW => self.run_with(slots, &mut [const { Value::Empty }; FEW]),
-            5..=SOME => self.run_with(slots, &mut [const { Value::Empty }; SOME]),
-            n => self.run_with(slots, &mut vec![Value::Empty; n]),
+            0 => self.run_with(slots, host, &mut []),
+            1..=FEW => self.run_with(slots, host, &mut [const { Value::Empty }; FEW]),
+            5..=SOME => self.run_with(slots, host, &mut [const { Value::Empty }; SOME]),
+            n => self.run_with(slots, host, &mut vec![Value::Empty; n]),
         }
     }
 
     #[cold]
     fn missing(&self, given: usize) -> Error {
-        let missing = self.slots.iter().find(|slot| **slot as usize >= given);
+        let missing = self.slots.as_slice().iter().find(|slot| **slot as usize >= given);
         Error::MissingSlot(missing.map_or(given, |slot| *slot as usize))
     }
 
-    fn run_with<'a>(&'a self, slots: &'a [Value<'a>], registers: &mut [Value<'a>]) -> Result<Value<'a>, Error> {
+    fn run_with<'a>(&'a self, slots: &'a [Value<'a>], host: impl Host<'a>, registers: &mut [Value<'a>]) -> Result<Value<'a>, Error> {
         let start = |v: &Variable| v.slot.map(|slot| slots[slot as usize].borrowed());
         // Most expressions have none, and an iterator over nothing still takes time.
         let variables = if self.variables.is_empty() { Vec::new() } else { self.variables.iter().map(start).collect() };
@@ -168,7 +261,12 @@ impl Program {
             names: &self.variables,
             others: Vec::new(),
             built: 0,
+            room: self.setup.room(),
+            given: 0,
+            kept: 0,
+            reads: self.slots.as_slice(),
             setup: &self.setup,
+            host,
         };
         let mut steps = self.steps.iter();
         if let Err(error) = self.steps(&mut frame, &mut steps) {
@@ -187,7 +285,7 @@ impl Program {
     /// Run the steps. When one fails, `left` says where that was. To find its place here would copy the
     /// result of every step once more, which is measurable.
     #[inline(always)]
-    fn steps<'a>(&'a self, frame: &mut Frame<'_, 'a>, left: &mut std::slice::Iter<'a, Step>) -> Result<(), Error> {
+    fn steps<'a, H: Host<'a>>(&'a self, frame: &mut Frame<'_, 'a, H>, left: &mut std::slice::Iter<'a, Step>) -> Result<(), Error> {
         while let Some(step) = left.next() {
             match *step {
                 Step::Work(work, to) => {
@@ -228,16 +326,42 @@ impl Setup {
     fn extra(&self) -> &Extra {
         self.extra.as_deref().expect("an expression with calls or failures has them")
     }
+
+    /// How much can be built before the limits have to be looked at.
+    fn room(&self) -> usize {
+        self.max_built.min(self.max_held)
+    }
+
+    fn too_deep(&self) -> Error {
+        match self.max_nesting {
+            MAX_NESTING => Error::TooDeep,
+            most => Error::TooNested(most),
+        }
+    }
 }
 
 /// Evaluate one step whose operands are all in `registers`, for the compiler.
 pub(crate) fn fold(work: Work, operands: &[Operand], registers: &mut [Value<'static>], setup: &Setup) -> Result<Value<'static>, Error> {
-    let mut frame =
-        Frame { constants: &[], slots: &[], operands, registers, variables: Vec::new(), names: &[], others: Vec::new(), built: 0, setup };
+    let mut frame = Frame {
+        constants: &[],
+        slots: &[],
+        operands,
+        registers,
+        variables: Vec::new(),
+        names: &[],
+        others: Vec::new(),
+        built: 0,
+        room: setup.room(),
+        given: 0,
+        kept: 0,
+        reads: &[],
+        setup,
+        host: Nobody,
+    };
     frame.work(work).map(Value::into_owned)
 }
 
-struct Frame<'r, 'a> {
+struct Frame<'r, 'a, H> {
     constants: &'a [Value<'a>],
     slots: &'a [Value<'a>],
     operands: &'r [Operand],
@@ -246,11 +370,21 @@ struct Frame<'r, 'a> {
     names: &'r [Variable],
     /// Variables whose names are not in the expression: `("a" + "b") = 1`.
     others: Vec<(String, Value<'a>)>,
+    /// The bytes of strings and lists that were built.
     built: usize,
+    /// How many may be before the limits have to be looked at.
+    room: usize,
+    /// The bytes of the values that the host gave.
+    given: usize,
+    /// The bytes of the values that the host keeps from this evaluation.
+    kept: usize,
+    /// The slots that the expression reads.
+    reads: &'r [u32],
     setup: &'r Setup,
+    host: H,
 }
 
-impl<'a> Frame<'_, 'a> {
+impl<'a, H: Host<'a>> Frame<'_, 'a, H> {
     #[inline]
     fn get(&self, operand: Operand) -> &Value<'a> {
         match operand {
@@ -281,10 +415,39 @@ impl<'a> Frame<'_, 'a> {
     /// Count memory about to be taken for strings and lists.
     fn charge(&mut self, bytes: usize) -> Result<(), Error> {
         self.built = self.built.saturating_add(bytes);
-        if self.built > self.setup.max_built {
-            return Err(Error::TooLarge(self.setup.max_built));
+        match self.built > self.room {
+            true => self.make_room(bytes),
+            false => Ok(()),
         }
-        Ok(())
+    }
+
+    /// Look at the limits, with this much memory about to be taken. What was built may be gone by now, so
+    /// what is still held is counted.
+    #[cold]
+    fn make_room(&mut self, bytes: usize) -> Result<(), Error> {
+        let Setup { max_built, max_held, .. } = *self.setup;
+        if self.built > max_built {
+            return Err(Error::TooLarge(max_built));
+        }
+        let kept = self.variables.iter().flatten().chain(self.others.iter().map(|(_, value)| value));
+        let held = self.registers.iter().chain(kept).fold(self.kept, |n, value| n.saturating_add(value.clone_size()));
+        // An expression that uses each value once for each time it is written holds no more than that.
+        let given = self.reads.iter().fold(self.given, |n, slot| n.saturating_add(self.slots[*slot as usize].size()));
+        match max_held.saturating_add(given).checked_sub(held.saturating_add(bytes)) {
+            Some(left) => {
+                self.room = max_built.min(self.built.saturating_add(left));
+                Ok(())
+            }
+            None => Err(Error::TooLarge(max_held)),
+        }
+    }
+
+    /// Whether a value of someone else's fits into the limits.
+    fn admit(&mut self, value: Value<'a>) -> Result<Value<'a>, Error> {
+        match &value {
+            Value::Tuple(values) if nests(values, self.setup.max_nesting) => Err(self.setup.too_deep()),
+            _ => Ok(value),
+        }
     }
 
     #[inline]
@@ -300,9 +463,11 @@ impl<'a> Frame<'_, 'a> {
             #[cfg(feature = "regex")]
             Work::Pattern(pattern, many) => {
                 let setup = self.setup;
-                self.regex(Some(&setup.patterns[pattern as usize]), many)
+                self.regex(Some(&setup.extra().patterns[pattern as usize]), many)
             }
             Work::Custom(function, argument) => self.custom(function, argument),
+            Work::Late(function, argument) => self.late(function, argument),
+            Work::Read(name) => self.read(name),
             Work::Tuple(many) => self.tuple(many),
             Work::Join(many) => self.join(many),
             Work::Index(many) => self.index(many),
@@ -314,11 +479,42 @@ impl<'a> Frame<'_, 'a> {
     #[inline(never)]
     fn custom(&mut self, function: u32, argument: Operand) -> Result<Value<'a>, Error> {
         let value = self.setup.extra().functions[function as usize].call(self.get(argument))?;
+        self.given = self.given.saturating_add(value.size());
         self.charge(value.clone_size())?;
-        match &value {
-            Value::Tuple(values) if nests(values, MAX_NESTING) => Err(Error::TooDeep),
-            _ => Ok(value),
+        self.admit(value)
+    }
+
+    #[inline(never)]
+    fn late(&mut self, function: u32, argument: Operand) -> Result<Value<'a>, Error> {
+        let name = &self.setup.extra().late[function as usize].name;
+        let argument = match argument {
+            Operand::Constant(i) => &self.constants[i as usize],
+            Operand::Slot(i) => &self.slots[i as usize],
+            Operand::Register(i) => &self.registers[i as usize],
+        };
+        let value = self.host.call(name, argument).unwrap_or_else(|| Err(Error::UnknownFunction(name.clone())))?;
+        self.given = self.given.saturating_add(value.size());
+        self.charge(value.clone_size())?;
+        self.admit(value)
+    }
+
+    fn read(&mut self, name: u32) -> Result<Value<'a>, Error> {
+        let name = &self.setup.extra().late[name as usize].name;
+        let value = self.host_value(name)?;
+        value.ok_or_else(|| Error::UnknownVariable(name.clone()))
+    }
+
+    /// The value that the host has for a name.
+    fn host_value(&mut self, name: &str) -> Result<Option<Value<'a>>, Error> {
+        let value = self.host.get(name)?;
+        if let Some(value @ (Value::String(_) | Value::Tuple(_))) = &value {
+            self.given = self.given.saturating_add(value.size());
+            // It gives what it may change as a copy.
+            if H::KEEPS {
+                self.charge(value.clone_size())?;
+            }
         }
+        Ok(value)
     }
 
     fn index(&mut self, many: Many) -> Result<Value<'a>, Error> {
@@ -378,8 +574,8 @@ impl<'a> Frame<'_, 'a> {
         for i in 0..many.len {
             values.push(self.take(self.operands[(many.start + i) as usize])?);
         }
-        if self.setup.deep && nests(&values, MAX_NESTING) {
-            return Err(Error::TooDeep);
+        if (self.setup.deep || H::KEEPS) && nests(&values, self.setup.max_nesting) {
+            return Err(self.setup.too_deep());
         }
         Ok(Value::Tuple(values))
     }
@@ -407,23 +603,47 @@ impl<'a> Frame<'_, 'a> {
         Ok(Value::String(Cow::Owned(text)))
     }
 
+    /// Whether a variable is the host's: one that it keeps, and that has no slot.
+    fn is_kept(&self, variable: usize) -> bool {
+        H::KEEPS && self.names[variable].slot.is_none()
+    }
+
+    /// Get the value that a variable starts from, if it has none yet.
+    fn start(&mut self, variable: usize) -> Result<(), Error> {
+        if self.variables[variable].is_none() {
+            let names = self.names;
+            self.variables[variable] = self.host_value(&names[variable].name)?;
+        }
+        Ok(())
+    }
+
     fn load(&mut self, variable: usize) -> Result<Value<'a>, Error> {
+        let name = &self.names[variable].name;
+        if self.is_kept(variable) {
+            return self.host_value(name)?.ok_or_else(|| Error::UnknownVariable(name.clone()));
+        }
+        self.start(variable)?;
         match &self.variables[variable] {
             Some(value) => {
                 let (value, size) = (value.clone(), value.clone_size());
                 self.charge(size)?;
                 Ok(value)
             }
-            None => Err(Error::UnknownVariable(self.names[variable].name.clone())),
+            None => Err(Error::UnknownVariable(name.clone())),
         }
     }
 
     fn assign(&mut self, operator: Option<Binary>, variable: usize, value: Operand) -> Result<(), Error> {
+        let name = &self.names[variable].name;
+        if self.is_kept(variable) {
+            return self.keep(operator, name, value);
+        }
+        self.start(variable)?;
         let value = match operator {
             None => self.take(value)?,
             Some(operator) => {
                 let Some(old) = self.variables[variable].take() else {
-                    return Err(Error::UnknownVariable(self.names[variable].name.clone()));
+                    return Err(Error::UnknownVariable(name.clone()));
                 };
                 let new = self.update(operator, &old, value)?;
                 self.variables[variable] = Some(old);
@@ -438,28 +658,47 @@ impl<'a> Frame<'_, 'a> {
         if let Some(variable) = self.names.iter().position(|v| *v.name == *name) {
             return self.assign(operator, variable, value);
         }
-        let known = self.others.iter().position(|(other, _)| other == name);
-        let (name, value) = match (operator, known) {
-            (None, _) => (name.to_string(), self.take(value)?),
-            (Some(_), None) => return Err(Error::UnknownVariable(name.into())),
-            (Some(operator), Some(at)) => {
-                let (name, old) = self.others[at].clone();
-                let new = self.update(operator, &old, value)?;
-                (name, new)
-            }
-        };
-        match known {
-            None => {
-                self.others.push((name, value));
-                Ok(())
-            }
-            Some(at) => {
-                let mut old = Some(std::mem::replace(&mut self.others[at].1, Value::Empty));
-                store(&mut old, value, self.setup.untyped)?;
-                self.others[at].1 = old.unwrap_or(Value::Empty);
-                Ok(())
-            }
+        let name = name.to_string();
+        if H::KEEPS {
+            return self.keep(operator, &name, value);
         }
+        let known = self.others.iter().position(|(other, _)| *other == name);
+        let mut old = match known {
+            Some(at) => Some(std::mem::replace(&mut self.others[at].1, Value::Empty)),
+            None => self.host_value(&name)?,
+        };
+        let value = match (operator, &old) {
+            (None, _) => self.take(value)?,
+            (Some(operator), Some(old)) => self.update(operator, old, value)?,
+            (Some(_), None) => return Err(Error::UnknownVariable(name.into())),
+        };
+        store(&mut old, value, self.setup.untyped)?;
+        let value = old.unwrap_or(Value::Empty);
+        match known {
+            Some(at) => self.others[at].1 = value,
+            None => self.others.push((name, value)),
+        }
+        Ok(())
+    }
+
+    /// Assign to a variable that the host keeps.
+    fn keep(&mut self, operator: Option<Binary>, name: &str, value: Operand) -> Result<(), Error> {
+        let value = match operator {
+            None => self.take(value)?,
+            Some(operator) => match self.host_value(name)? {
+                Some(old) => self.update(operator, &old, value)?,
+                None => return Err(Error::UnknownVariable(name.into())),
+            },
+        };
+        let old = self.host.look(name)?;
+        if let (Some((old, _)), false) = (old, self.setup.untyped) {
+            keeps_type(old, &value)?;
+        }
+        // Text that is borrowed is copied for it.
+        let size = value.size();
+        self.charge(size - value.clone_size().min(size))?;
+        self.kept = self.kept.saturating_sub(old.map_or(0, |(_, size)| size)).saturating_add(size);
+        self.host.set(name, value.into_owned())
     }
 
     /// What `old += value` and its like make.
@@ -489,6 +728,7 @@ impl<'a> Frame<'_, 'a> {
                 Ok(Value::Int(f(a, b)))
             }
             (Builtin::Min | Builtin::Max, _) => extreme(function, self.many(many).iter().map(|o| self.get(*o))),
+            (Builtin::IntegerMin | Builtin::IntegerMax, _) => integer_extreme(function, self.many(many).iter().map(|o| self.get(*o))),
             (Builtin::If, 3) => {
                 let chosen = if self.get(operand(0)).as_bool()? { 1 } else { 2 };
                 self.take(operand(chosen))
@@ -555,6 +795,7 @@ impl<'a> Frame<'_, 'a> {
                 Type::Empty => "empty",
             })),
             Builtin::Min | Builtin::Max => extreme(function, v.as_tuple()?.iter())?,
+            Builtin::IntegerMin | Builtin::IntegerMax => integer_extreme(function, v.as_tuple()?.iter())?,
             Builtin::If => {
                 let [condition, yes, no] = v.as_array()?;
                 let chosen = if condition.as_bool()? { yes } else { no };
@@ -633,7 +874,7 @@ impl<'a> Frame<'_, 'a> {
 
     #[cfg(feature = "regex")]
     fn room(&self) -> pattern::Room {
-        pattern::Room { left: self.setup.max_built - self.built, max: self.setup.max_built }
+        pattern::Room { left: self.setup.max_built.saturating_sub(self.built), max: self.setup.max_built }
     }
 
     /// Match two arguments, or replace with three. The pattern is compiled here unless it is given.
@@ -658,26 +899,26 @@ impl<'a> Frame<'_, 'a> {
     }
 }
 
-/// Whether a list with these values puts more than `most` lists inside each other.
-fn nests(values: &[Value<'_>], most: usize) -> bool {
-    most == 0 || values.iter().any(|v| matches!(v, Value::Tuple(inner) if nests(inner, most - 1)))
+/// An assignment gives a variable no value of another type than it has.
+fn keeps_type(old: Type, value: &Value<'_>) -> Result<(), Error> {
+    if old == value.type_of() {
+        return Ok(());
+    }
+    let expected = match old {
+        Type::String => Expected::String,
+        Type::Float => Expected::Float,
+        Type::Int => Expected::Int,
+        Type::Boolean => Expected::Boolean,
+        Type::Tuple => Expected::Tuple,
+        Type::Empty => Expected::Empty,
+    };
+    Err(Error::expected(expected, value))
 }
 
 /// Give a variable a value. It keeps its type once it has one, unless it is `untyped`.
 fn store<'a>(variable: &mut Option<Value<'a>>, value: Value<'a>, untyped: bool) -> Result<(), Error> {
     if let (Some(old), false) = (&variable, untyped) {
-        let expected = match old.type_of() {
-            old if old == value.type_of() => None,
-            Type::String => Some(Expected::String),
-            Type::Float => Some(Expected::Float),
-            Type::Int => Some(Expected::Int),
-            Type::Boolean => Some(Expected::Boolean),
-            Type::Tuple => Some(Expected::Tuple),
-            Type::Empty => Some(Expected::Empty),
-        };
-        if let Some(expected) = expected {
-            return Err(Error::expected(expected, &value));
-        }
+        keeps_type(old.type_of(), &value)?;
     }
     *variable = Some(value);
     Ok(())
@@ -712,8 +953,8 @@ fn binary(operator: Binary, l: &Value<'_>, r: &Value<'_>) -> Result<Value<'stati
         FloatDiv => Ok(Value::Float(l.as_number()? / r.as_number()?)),
         Rem => arithmetic('%', i64::checked_rem, |l, r| l % r),
         Pow => Ok(Value::Float(l.as_number()?.powf(r.as_number()?))),
-        Eq => Ok(Value::Boolean(l == r)),
-        Ne => Ok(Value::Boolean(l != r)),
+        Eq => Ok(Value::Boolean(l.is(r))),
+        Ne => Ok(Value::Boolean(!l.is(r))),
         Gt => Ok(Value::Boolean(compare(l, r)? == Some(Ordering::Greater))),
         Lt => Ok(Value::Boolean(compare(l, r)? == Some(Ordering::Less))),
         Ge => Ok(Value::Boolean(matches!(compare(l, r)?, Some(Ordering::Greater | Ordering::Equal)))),
@@ -764,9 +1005,6 @@ fn not_compared(l: &Value<'_>, r: &Value<'_>) -> Error {
 
 /// The smallest or largest of some numbers. An integer and a float that are equal give the float, and
 /// `nan` only comes of nothing else.
-///
-/// evalexpr 11.3.1 starts from the largest integer (for `max`, the smallest) as if it were in the list,
-/// and gives that one for `min(1e19, 2e19)`.
 fn extreme<'v, 'a: 'v>(function: Builtin, values: impl Iterator<Item = &'v Value<'a>>) -> Result<Value<'static>, Error> {
     let smallest = matches!(function, Builtin::Min);
     let (mut int, mut float) = (None::<i64>, None::<f64>);
@@ -788,6 +1026,22 @@ fn extreme<'v, 'a: 'v>(function: Builtin, values: impl Iterator<Item = &'v Value
     }
 }
 
+/// The same as evalexpr 11.3.1 has it, which starts from the largest integer (for `max`, the smallest) as if
+/// it were in the list, and gives that one for `min(1e19, 2e19)` and for an empty list.
+fn integer_extreme<'v, 'a: 'v>(function: Builtin, values: impl Iterator<Item = &'v Value<'a>>) -> Result<Value<'static>, Error> {
+    let smallest = matches!(function, Builtin::IntegerMin);
+    let (mut int, mut float) = if smallest { (i64::MAX, f64::INFINITY) } else { (i64::MIN, f64::NEG_INFINITY) };
+    for v in values {
+        match v {
+            Value::Int(v) => int = if smallest { int.min(*v) } else { int.max(*v) },
+            Value::Float(v) => float = if smallest { float.min(*v) } else { float.max(*v) },
+            v => return Err(Error::expected(Expected::Number, v)),
+        }
+    }
+    let of_int = if smallest { (int as f64) < float } else { (int as f64) > float };
+    Ok(if of_int { Value::Int(int) } else { Value::Float(float) })
+}
+
 fn scalar<'v, 'a>(v: &'v Value<'a>) -> Result<&'v Value<'a>, Error> {
     match v {
         Value::Tuple(_) | Value::Empty => Err(Error::expected(Expected::Scalar, v)),
@@ -798,7 +1052,7 @@ fn scalar<'v, 'a>(v: &'v Value<'a>) -> Result<&'v Value<'a>, Error> {
 fn contains(list: &Value<'_>, value: &Value<'_>) -> Result<Value<'static>, Error> {
     let list = list.as_tuple()?;
     let value = scalar(value)?;
-    Ok(Value::Boolean(list.iter().any(|v| v == value)))
+    Ok(Value::Boolean(list.iter().any(|v| v.is(value))))
 }
 
 fn contains_any(list: &Value<'_>, values: &Value<'_>) -> Result<Value<'static>, Error> {
@@ -806,7 +1060,7 @@ fn contains_any(list: &Value<'_>, values: &Value<'_>) -> Result<Value<'static>, 
     let mut found = false;
     for value in values.as_tuple()? {
         let value = scalar(value)?;
-        found = found || list.iter().any(|v| v == value);
+        found = found || list.iter().any(|v| v.is(value));
     }
     Ok(Value::Boolean(found))
 }

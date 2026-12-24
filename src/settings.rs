@@ -4,37 +4,37 @@
 use crate::builtin::Builtin;
 use crate::compiler::Compiler;
 use crate::error::Error;
-use crate::token::Binary;
+use crate::token::{Binary, Lexer};
 use crate::tree::{Kind, Tree};
 
 impl Compiler<'_> {
     /// Put what the settings ask for into the tree.
-    pub(crate) fn apply(&self, tree: &mut Tree) {
+    pub(crate) fn apply(&self, tree: &mut Tree, lexer: &Lexer<'_>) {
         if self.functions.is_empty() && !self.float_division && !self.short_circuit {
             return;
         }
-        for at in 0..tree.nodes.len() {
-            let kids = tree[at].kids();
-            let kind = match &tree[at].kind {
-                Kind::Binary(operator) if kids.len() == 2 => Kind::Binary(self.operator(*operator)),
-                Kind::Assign(Some(operator)) => match (self.operator(*operator), kids) {
+        for at in 0..tree.nodes.len() as u32 {
+            let node = tree[at];
+            tree[at].kind = match node.kind {
+                Kind::Binary(operator) if node.count == 2 => Kind::Binary(self.operator(operator)),
+                Kind::Assign(Some(operator)) => match (self.operator(operator), tree.first(at)) {
                     // `a &&= b` is `a = a && b`.
-                    (lazy @ (Binary::AndThen | Binary::OrElse), &[target, value]) => {
-                        let Kind::Write(name) = &tree[target].kind else { continue };
-                        let read = Kind::Read(name.clone());
-                        let read = tree.add_at(target, read, tree[target].kids.clone());
-                        let both = tree.add_at(at, Kind::Binary(lazy), [read, value].into());
-                        tree.nodes[at].kids = [target, both].into();
+                    (lazy @ (Binary::AndThen | Binary::OrElse), Some(target)) if node.count == 2 => {
+                        let (Kind::Write(name), Some(value)) = (tree[target].kind, tree.next(target)) else { continue };
+                        let read = tree.add_at(target, Kind::Read(name));
+                        let both = tree.add_at(at, Kind::Binary(lazy));
+                        tree.set_kids(both, &[read, value]);
+                        tree.set_kids(at, &[target, both]);
                         Kind::Assign(None)
                     }
                     (Binary::FloatDiv, _) => Kind::Assign(Some(Binary::FloatDiv)),
                     _ => continue,
                 },
-                Kind::Call(name) => match self.functions.iter().rposition(|f| f.name() == name) {
+                Kind::Call(name) => match self.functions.iter().rposition(|f| f.name() == lexer.name(name)) {
                     Some(function) => Kind::Custom(function as u32),
-                    None if self.short_circuit && name == "if" => match tree.argument_list(at) {
-                        Some(list) if tree[list].kids().len() == 3 => {
-                            tree.nodes[at].kids = tree[list].kids.clone();
+                    None if self.short_circuit && lexer.name(name) == "if" && self.has("if") => match tree.argument_list(at) {
+                        Some(list) if tree[list].count == 3 => {
+                            tree.take_kids(at, list);
                             Kind::If
                         }
                         _ => continue,
@@ -43,7 +43,6 @@ impl Compiler<'_> {
                 },
                 _ => continue,
             };
-            tree.nodes[at].kind = kind;
         }
     }
 
@@ -56,32 +55,53 @@ impl Compiler<'_> {
         }
     }
 
+    /// Whether the language's function of this name can be called.
+    fn has(&self, name: &str) -> bool {
+        self.builtins.map_or(true, |names| names.contains(&name))
+    }
+
+    /// The language's function of this name, as the settings want it.
+    pub(crate) fn builtin(&self, name: &str) -> Option<Builtin> {
+        let function = Builtin::by_name(name).filter(|_| self.has(name))?;
+        Some(match function {
+            Builtin::Min if self.integer_min_max => Builtin::IntegerMin,
+            Builtin::Max if self.integer_min_max => Builtin::IntegerMax,
+            function => function,
+        })
+    }
+
     /// The first mistake that no evaluation can get past, whether it would reach it or not. `known` says
     /// whether a name can have a value.
-    pub(crate) fn check(&self, tree: &Tree, known: impl Fn(&str) -> bool) -> Result<(), Error> {
+    pub(crate) fn check(&self, tree: &Tree, lexer: &Lexer<'_>, known: impl Fn(&str) -> bool) -> Result<(), Error> {
         for (at, node) in tree.nodes.iter().enumerate() {
-            let given = node.kids().len();
-            let takes = |expected: usize| match given == expected {
+            let takes = |expected: u32| match node.count == expected {
                 true => Ok(()),
-                false => Err(Error::MissingOperand { expected, actual: given }),
+                false => Err(Error::MissingOperand { expected: expected as usize, actual: node.count as usize }),
             };
-            let checked = match &node.kind {
-                Kind::Read(name) if !known(name) => Err(unknown(name)),
-                Kind::Call(name) if Builtin::by_name(name).is_none() => Err(Error::UnknownFunction(name.as_str().into())),
+            let checked = match node.kind {
+                Kind::Read(name) if !known(lexer.name(name)) => Err(unknown(lexer.name(name))),
+                Kind::Call(name) if !self.late_names && self.builtin(lexer.name(name)).is_none() => {
+                    Err(Error::UnknownFunction(lexer.name(name).into()))
+                }
                 Kind::Assign(_) if self.read_only => Err(Error::ReadOnly),
                 Kind::Unary(_) | Kind::Call(_) | Kind::Custom(_) => takes(1),
                 Kind::Binary(_) | Kind::Assign(_) | Kind::Index => takes(2),
                 _ => Ok(()),
             };
-            checked.map_err(|e| tree.span(at).locate(e))?;
+            checked.map_err(|e| tree.span(at as u32).locate(e))?;
         }
         Ok(())
     }
 }
 
-/// The error for a word that is no name: one that starts as a number does was meant as one.
+/// Whether a word starts as a number does, and so was meant as one if nothing has that name.
+pub(crate) fn is_like_a_number(word: &str) -> bool {
+    word.trim_start_matches('.').starts_with(|c: char| c.is_ascii_digit())
+}
+
+/// The error for a word that is no name.
 pub(crate) fn unknown(word: &str) -> Error {
-    match word.trim_start_matches('.').starts_with(|c: char| c.is_ascii_digit()) {
+    match is_like_a_number(word) {
         true => Error::InvalidNumber(word.into()),
         false => Error::UnknownVariable(word.into()),
     }
@@ -89,10 +109,10 @@ pub(crate) fn unknown(word: &str) -> Error {
 
 impl Tree {
     /// The list that is the whole argument of a call: `f(1, 2)`, `f((1, 2))`.
-    pub(crate) fn argument_list(&self, call: usize) -> Option<usize> {
+    pub(crate) fn argument_list(&self, call: u32) -> Option<u32> {
         let mut at = call;
-        while let [only] = self[at].kids() {
-            at = *only;
+        while let Some(only) = self.only(at) {
+            at = only;
             match self[at].kind {
                 Kind::Group => {}
                 Kind::Tuple => return Some(at),
