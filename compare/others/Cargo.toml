@@ -1,22 +1,36 @@
+# The speed and memory of quickexpr beside other crates that evaluate expressions. Its own workspace, so none of them is
+# ever a dependency of quickexpr. See ../README.md.
 [package]
-name = "others"
+name = "quickexpr-others"
 version = "0.0.0"
 edition = "2021"
+publish = false
+
 [workspace]
-[dependencies]
-quickexpr = { path = "../.." }
-evalexpr = "=11.3.1"
-fasteval = { version = "0.2", features = ["unsafe-vars"] }
-meval = "0.2"
-exmex = "0.22"
-rhai = "1"
-cel = "0"
-zen-expression = "2"
-serde_json = "1"
+
 [features]
+# Count what is allocated, for `memory`. It makes the times longer.
 count = []
 
+[[bin]]
+name = "quickexpr-others"
+path = "src/main.rs"
+
+[dependencies]
+cel = "0.16"
+evalexpr = "=11.3.1"
+exmex = "0.22"
+fasteval = { version = "0.2", features = ["unsafe-vars"] }
+meval = "0.2"
+quickexpr = { path = "../.." }
+rhai = "1"
+serde_json = "1"
+zen-expression = "2"
+
 [profile.release]
-debug = 1
 lto = true
 codegen-units = 1
+
+# A macro of fasteval's asks for its own feature here.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("unsafe-vars"))'] }
