@@ -49,6 +49,8 @@ pub(crate) enum Kind {
     /// The variable of this number, in the place of a name that is read.
     Variable(u32),
     Read(Name),
+    /// The constant at this place in the compiler's list, in the place of its name.
+    Constant(u32),
     /// The name before an assignment. As a value it is the name itself.
     Write(Name),
 }

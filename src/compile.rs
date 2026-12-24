@@ -311,7 +311,7 @@ impl<'c> Lower<'c> {
     /// The mistakes that a strict compiler refuses.
     fn check(&mut self, tree: &Tree) -> Result<(), Error> {
         let known = |name: &str| {
-            let slot = || self.compiler.names.contains(&name);
+            let slot = || self.compiler.names.contains(&name) || self.constant_of(name).is_some();
             self.known.get(name).is_some() || slot() || self.compiler.late_names.contains(&name)
         };
         match self.lexer {
@@ -520,7 +520,7 @@ impl<'c> Lower<'c> {
             match (tree[at].kind, tree.only(at)) {
                 (Kind::Group, Some(only)) => at = only,
                 (Kind::Group, None) => return tree[at].count == 0,
-                (Kind::Int(_) | Kind::Float(_) | Kind::Boolean(_) | Kind::Text(_) | Kind::Slot(_), _) => return true,
+                (Kind::Int(_) | Kind::Float(_) | Kind::Boolean(_) | Kind::Text(_) | Kind::Slot(_) | Kind::Constant(_), _) => return true,
                 (Kind::Unary(Unary::Neg), Some(only)) => {
                     return matches!(tree[only].kind, Kind::Int(_) | Kind::Float(_));
                 }
@@ -537,6 +537,8 @@ impl<'c> Lower<'c> {
         for (at, node) in tree.nodes.iter().enumerate() {
             if let (Kind::Assign(_), Some(target)) = (node.kind, tree.first(at as u32)) {
                 match self.target(tree[target].kind) {
+                    // That is a mistake.
+                    Some(name) if self.constant_of(name).is_some() => {}
                     Some(name) => drop(self.variable(name, true)),
                     None => self.any_assigned = true,
                 }
@@ -548,9 +550,12 @@ impl<'c> Lower<'c> {
             }
             for node in &tree.nodes {
                 if let Kind::Read(name) = node.kind {
-                    self.variable(self.name(name), true);
+                    if self.constant_of(self.name(name)).is_none() {
+                        self.variable(self.name(name), true);
+                    }
                 }
             }
+            self.extra.fixed = self.compiler.constants.iter().map(|(name, _)| *name).filter(|name| self.constant_of(name).is_some()).map(Into::into).collect();
             for variable in 0..self.variables.len() as u32 {
                 self.read_slot(variable);
             }
@@ -569,7 +574,13 @@ impl<'c> Lower<'c> {
                         node.kind = Kind::Slot(slot);
                         continue;
                     }
-                    None => self.variable(name, false),
+                    None => match self.constant_of(name) {
+                        Some(constant) => {
+                            node.kind = Kind::Constant(constant);
+                            continue;
+                        }
+                        None => self.variable(name, false),
+                    },
                 },
             };
             node.kind = Kind::Variable(variable);
@@ -660,6 +671,16 @@ impl<'c> Lower<'c> {
             Kind::Text(text) if !text.escaped => self.source.text.get(text.start as usize..text.end as usize),
             _ => None,
         }
+    }
+
+    /// The place of a name in the compiler's constants, if it is one of them and no slot.
+    pub(crate) fn constant_of(&self, name: &str) -> Option<u32> {
+        let at = self.compiler.constants.iter().rposition(|(constant, _)| *constant == name)?;
+        (!self.compiler.names.contains(&name)).then_some(at as u32)
+    }
+
+    pub(crate) fn push_known(&mut self, constant: u32) {
+        self.push_constant(self.compiler.constants[constant as usize].1.clone().into_owned());
     }
 
     #[inline]
@@ -945,6 +966,7 @@ impl<'c> Lower<'c> {
             // An assignment to more than a name: the name is a string then.
             Kind::Write(name) => self.push_constant(self.name(name).to_string().into()),
             Kind::Slot(slot) => self.slot(slot),
+            Kind::Constant(constant) => self.push_known(constant),
             Kind::Variable(variable) => self.read_variable(variable)?,
             // Every name that is read has become one of the two above.
             Kind::Read(_) => {}
@@ -1068,6 +1090,9 @@ impl<'c> Lower<'c> {
         takes?;
         // The last two items are the name and the value. What waits below them was read before this.
         let name = tree.first(at).and_then(|target| self.target(tree[target].kind));
+        if name.is_some_and(|name| self.constant_of(name).is_some()) {
+            return Err(Error::ReadOnly);
+        }
         let Some(variable) = name.and_then(|name| self.known.get(name)) else {
             self.keep_all(2);
             let (value, name) = (self.many(1), self.many(1));
@@ -1214,6 +1239,7 @@ mod tests {
         const OPERATORS: [&str; 14] = ["+", "-", "*", "/", "%", "^", "==", "!=", "<", ">", "<=", ">=", "&&", "||"];
         let functions = [Function::new("f", |v| Ok(v.clone().into_owned())), Function::new("len", |_| Ok(Value::Empty))];
         let plain = Compiler::new().names(&["a", "b", "d.e", "a"]);
+        let constants = [("x", Value::Int(5)), ("a", Value::Int(6)), ("y", "text".into())];
         let compilers = [
             plain,
             plain.strict(),
@@ -1225,6 +1251,7 @@ mod tests {
             Compiler::evalexpr_11(),
             Compiler::new().max_nesting(1).max_operators(12).max_code_len(40),
             plain.builtins(&["max"]).characters().read_only(),
+            plain.constants(&constants).strict(),
         ];
         let mut random = 88_172_645_463_325_252u64;
         let mut below = |n: usize| {

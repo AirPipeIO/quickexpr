@@ -193,6 +193,8 @@ pub(crate) struct Extra {
     /// The names that are looked up at each evaluation, one for each time that they are.
     pub late: Vec<Box<str>>,
     pub named: Vec<Named>,
+    /// Names that nothing can be assigned to, for [`Code::AssignNamed`].
+    pub fixed: Vec<Box<str>>,
     pub failures: Vec<Error>,
     /// Where each step is in the text and then the end, if errors are to say it.
     pub spans: Vec<Span>,
@@ -207,8 +209,8 @@ impl Extra {
         if !self.patterns.is_empty() {
             return false;
         }
-        let Self { functions, late, named, failures, spans, .. } = self;
-        functions.is_empty() && late.is_empty() && named.is_empty() && failures.is_empty() && spans.is_empty()
+        let Self { functions, late, named, fixed, failures, spans, .. } = self;
+        fixed.is_empty() && functions.is_empty() && late.is_empty() && named.is_empty() && failures.is_empty() && spans.is_empty()
     }
 }
 

@@ -743,3 +743,66 @@ fn rust_numbers() {
     assert_eq!(plain.compile("1_000 + 0b1").unwrap().identifiers().len(), 2);
     assert_eq!(rust.strict().compile("1_000").unwrap().eval(&[]), Ok(1000.into()));
 }
+
+#[test]
+fn constants() {
+    let constants = [("pi", Value::Float(3.25)), ("plans", list(&[s("free"), s("pro")])), ("a", Value::Int(1)), ("pi", Value::Float(3.5))];
+    let plain = Compiler::new().names(&["a", "b"]);
+    let with = plain.constants(&constants);
+    let slots = [Value::Int(7), Value::Int(8)];
+    let read_only = Error::ReadOnly.to_string();
+    differ(
+        with,
+        plain,
+        &slots,
+        &[
+            ("pi", "Float(3.5)"),
+            ("2 * pi * b", "Float(56.0)"),
+            ("contains(plans, \"pro\") && !contains(plans, \"x\")", "Boolean(true)"),
+            ("x = pi; x += 1; x + pi", "Float(8.0)"),
+            ("if(b > 1, pi, 0)", "Float(3.5)"),
+            ("pi = 1", &read_only),
+            ("pi += 1; pi", &read_only),
+            ("\"pi\" = 1", &read_only),
+            ("(\"p\" + \"i\") = 1", &read_only),
+            ("(\"x\" + \"y\") = pi; xy", "Float(3.5)"),
+        ],
+    );
+    // A slot of the same name goes first.
+    agree(with, plain, &slots, &[("a", "Int(7)"), ("a = 2; a", "Int(2)"), ("a + b", "Int(15)"), ("(\"\" + \"a\") = 3; a", "Int(3)")]);
+    assert!(with.strict().compile("pi * r").is_err());
+    assert!(with.strict().compile("pi * b").is_ok());
+    assert!(with.strict().compile("pi = 1").is_err());
+    assert_eq!(answer(with.short_circuit(), "b > 1 && pi > 3 || plans == ()", &slots), "Boolean(true)");
+    // It is not asked for.
+    let expr = with.compile("pi + c").unwrap();
+    assert_eq!(Compiler::new().constants(&constants).compile("pi + c").unwrap().eval_with(&[("c", 1.0), ("pi", 0.0)]), Ok(4.5.into()));
+    assert_eq!(expr.identifiers().len(), 2);
+}
+
+#[test]
+fn short_names() {
+    let plain = Compiler::new();
+    let short = plain.short_names();
+    differ(
+        short,
+        plain,
+        &[],
+        &[
+            ("sqrt(16)", "Float(4.0)"),
+            ("abs(-2) + abs(1.5)", "Float(3.5)"),
+            ("to_uppercase(\"a\") + trim(\" b \")", "String(\"Ab\")"),
+            ("substring(\"abc\", 1)", "String(\"bc\")"),
+            ("len(from(12))", "Int(2)"),
+            ("is_nan(sqrt(-1))", "Boolean(true)"),
+        ],
+    );
+    let [sqr, len] = ["sqr", "math::len"].map(|name| Error::UnknownFunction(name.into()).to_string());
+    agree(short, plain, &[], &[("math::sqrt(16) + len(\"a\")", "Float(5.0)"), ("sqr(1)", &sqr), ("math::len(\"\")", &len)]);
+    let few = short.builtins(&["math::sqrt", "abs"]).strict();
+    assert!(few.compile("sqrt(1) + math::sqrt(1) + abs(1)").is_ok());
+    assert!(few.compile("math::abs(1)").is_err());
+    assert!(few.compile("cos(1)").is_err());
+    let functions = [Function::new("sqrt", |_| Ok(Value::Int(0)))];
+    assert_eq!(answer(short.functions(&functions), "sqrt(16)", &[]), "Int(0)");
+}

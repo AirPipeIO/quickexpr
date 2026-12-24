@@ -484,6 +484,9 @@ impl<'a, 'h> Frame<'a, 'h> {
         let Named { operator, name, value } = program.extra().named[step.b as usize];
         let (name, value) = (registers.get(name), registers.get(value));
         let name: Box<str> = self.values().get(name, &mut spare()).as_str()?.into();
+        if program.extra().fixed.contains(&name) {
+            return Err(Error::ReadOnly);
+        }
         // `old += value` works on the old value, in the register of this step.
         let variable = program.variables.iter().position(|variable| variable.name == name).map(|at| at as u32);
         let known = self.others.iter().position(|(other, _)| *other == name);

@@ -208,6 +208,10 @@ impl<'c> Lower<'c> {
                     self.slot(slot);
                     return Some(());
                 }
+                None if !self.compiler.constants.is_empty() && self.constant_of(name).is_some() => {
+                    self.push_known(self.constant_of(name)?);
+                    return Some(());
+                }
                 None if self.compiler.strict && !self.compiler.late_names.contains(&name) => return None,
                 None => self.variable(name, false),
             },

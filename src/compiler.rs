@@ -1,5 +1,6 @@
 use crate::error::{Error, Span};
 use crate::function::Function;
+use crate::value::Value;
 use crate::{compile, Expr, MAX_BUILT_BYTES, MAX_CODE_LEN, MAX_NESTING, MAX_OPERATORS};
 
 /// A piece of an expression, for a caller that already knows where its values go.
@@ -22,8 +23,10 @@ pub enum Part<'p> {
 /// | Setting | |
 /// |---|---|
 /// | [`names`](Self::names) | names the expression may read |
+/// | [`constants`](Self::constants) | names with a value that never changes |
 /// | [`functions`](Self::functions) | functions written in Rust |
 /// | [`builtins`](Self::builtins) | which functions of the language there are |
+/// | [`short_names`](Self::short_names) | `sqrt` for `math::sqrt` |
 /// | [`read_only`](Self::read_only) | no assignments |
 /// | [`float_division`](Self::float_division) | `1 / 4` is `0.25` |
 /// | [`short_circuit`](Self::short_circuit) | `&&`, `\|\|` and `if` evaluate only what they need |
@@ -41,8 +44,10 @@ pub enum Part<'p> {
 #[derive(Clone, Copy, Debug)]
 pub struct Compiler<'n> {
     pub(crate) names: &'n [&'n str],
+    pub(crate) constants: &'n [(&'n str, Value<'n>)],
     pub(crate) functions: &'n [Function],
     pub(crate) builtins: Option<&'n [&'n str]>,
+    pub(crate) short_names: bool,
     pub(crate) read_only: bool,
     pub(crate) late_names: &'n [&'n str],
     pub(crate) integer_min_max: bool,
@@ -85,8 +90,10 @@ impl<'n> Compiler<'n> {
     pub const fn new() -> Self {
         Self {
             names: &[],
+            constants: &[],
             functions: &[],
             builtins: None,
+            short_names: false,
             read_only: false,
             late_names: &[],
             integer_min_max: false,
@@ -151,6 +158,21 @@ impl<'n> Compiler<'n> {
         Self { names, ..self }
     }
 
+    /// Names with a value that is known now, and is part of what is compiled: what can be worked out from it is worked
+    /// out once. Assigning to one is an [`Error::ReadOnly`]. A name that is in [`names`](Self::names) too is a slot.
+    ///
+    /// ```
+    /// use quickexpr::{Compiler, Value};
+    ///
+    /// let constants = [("pi", Value::Float(std::f64::consts::PI)), ("vat", Value::Float(0.2))];
+    /// let area = Compiler::new().constants(&constants).names(&["r"]).compile("pi * r ^ 2")?;
+    /// assert_eq!(area.eval_floats(&[1.0])?, std::f64::consts::PI);
+    /// # Ok::<(), quickexpr::Error>(())
+    /// ```
+    pub const fn constants(self, constants: &'n [(&'n str, Value<'n>)]) -> Self {
+        Self { constants, ..self }
+    }
+
     /// Functions the expression may call, beside those of the language. One with the name of a function
     /// of the language takes its place. See [`Function`].
     ///
@@ -186,6 +208,19 @@ impl<'n> Compiler<'n> {
     /// ```
     pub const fn builtins(self, names: &'n [&'n str]) -> Self {
         Self { builtins: Some(names), ..self }
+    }
+
+    /// Let the functions whose names start with `math::` and `str::` be called without that too.
+    ///
+    /// ```
+    /// use quickexpr::Compiler;
+    ///
+    /// let distance = Compiler::new().short_names().names(&["x", "y"]).compile("sqrt(x ^ 2 + y ^ 2)")?;
+    /// assert_eq!(distance.eval_floats(&[3.0, 4.0])?, 5.0);
+    /// # Ok::<(), quickexpr::Error>(())
+    /// ```
+    pub const fn short_names(self) -> Self {
+        Self { short_names: true, ..self }
     }
 
     /// Refuse assignments (`a = 1`) when they are evaluated.

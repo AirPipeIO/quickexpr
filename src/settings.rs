@@ -67,7 +67,14 @@ impl Compiler<'_> {
 
     /// The language's function of this name, as the settings want it.
     pub(crate) fn builtin(&self, name: &str) -> Option<Builtin> {
-        let function = Builtin::by_name(name).filter(|_| self.has(name))?;
+        let function = match Builtin::by_name(name) {
+            Some(function) => Some(function).filter(|_| self.has(name)),
+            None if self.short_names => ["math::", "str::"].iter().find_map(|module| {
+                let long = format!("{module}{name}");
+                Builtin::by_name(&long).filter(|_| self.has(name) || self.has(&long))
+            }),
+            None => None,
+        }?;
         Some(match function {
             Builtin::Min if self.integer_min_max => Builtin::IntegerMin,
             Builtin::Max if self.integer_min_max => Builtin::IntegerMax,
