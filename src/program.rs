@@ -86,8 +86,6 @@ pub(crate) enum Code {
     Custom,
     /// A call with `a` of a function that the evaluation's caller may have, by its name in [`Extra::late`].
     Late,
-    /// The value that the evaluation's caller has for the name at `b` in [`Extra::late`].
-    Read,
     /// A list of many operands.
     Tuple,
     /// The text of many operands, one after the other.
@@ -211,12 +209,17 @@ pub(crate) struct Setup {
     pub deep: bool,
 }
 
-/// A variable that the expression assigns to. Its register is the one of its own number.
+/// A variable that the expression assigns to, or whose value comes from the caller of the evaluation. Its register
+/// is the one of its own number.
 #[derive(Clone, Debug)]
 pub(crate) struct Variable {
     pub name: Box<str>,
     /// The slot it starts from, if the compiler was given its name.
     pub slot: Option<u32>,
+    /// Whether the expression may assign to it.
+    pub assigned: bool,
+    /// How often the expression reads it.
+    pub reads: u32,
 }
 
 /// A slot that is read before the first step, and the register for its value.

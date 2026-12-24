@@ -18,10 +18,35 @@ pub(crate) trait Host<'a> {
     fn get(&mut self, name: &str) -> Result<Option<Value<'a>>, Error>;
     /// Give a variable a value.
     fn set(&mut self, name: &str, value: Value<'static>) -> Result<(), Error>;
-    /// Whether it does. If not, `set` is never called, and what is assigned is gone when the evaluation ends.
-    fn keeps(&self) -> bool;
+    /// What becomes of what is assigned.
+    fn keeps(&self) -> Keeps;
+    /// Take what a variable has at the end, or at an error.
+    fn hand_over(&mut self, variable: Assigned, value: Value<'a>) {
+        let _ = (variable, value);
+    }
     /// Call a function, if there is one of this name.
     fn call(&mut self, name: &str, argument: &Value<'_>) -> Result<Option<Value<'a>>, Error>;
+}
+
+/// What becomes of an evaluation's assignments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Keeps {
+    /// They are gone when the evaluation ends, and there are no values but the slots to begin with.
+    NoValues,
+    /// They are gone when the evaluation ends.
+    Nothing,
+    /// The host gets each with [`Host::set`], and is asked again for the value.
+    AtOnce,
+    /// The host gets the last to each variable with [`Host::hand_over`].
+    AtEnd,
+}
+
+/// What was assigned to.
+pub(crate) enum Assigned {
+    /// The variable of this number.
+    Variable(usize),
+    /// One whose name is not in the expression.
+    Name(Box<str>),
 }
 
 /// The caller of an evaluation that has only slots.
@@ -34,8 +59,8 @@ impl<'a> Host<'a> for Nobody {
     fn set(&mut self, _: &str, _: Value<'static>) -> Result<(), Error> {
         Ok(())
     }
-    fn keeps(&self) -> bool {
-        false
+    fn keeps(&self) -> Keeps {
+        Keeps::NoValues
     }
     fn call(&mut self, _: &str, _: &Value<'_>) -> Result<Option<Value<'a>>, Error> {
         Ok(None)
@@ -75,12 +100,71 @@ pub(crate) struct Frame<'a, 'h> {
 impl<'a, 'h> Frame<'a, 'h> {
     pub(crate) fn new(program: &'a Program, slots: &'a [Value<'a>], host: &'h mut dyn Host<'a>) -> Self {
         let Setup { max_built, max_held, .. } = program.setup;
-        let kept = Kept::new(host.keeps());
+        let kept = Kept::new(host.keeps() == Keeps::AtOnce);
         Self { program, slots, kept, others: Vec::new(), built: 0, room: max_built.min(max_held), given: 0, stored: 0, host }
     }
 
     fn values(&self) -> Values<'_, 'a> {
         Values { slots: self.slots, texts: &self.program.texts, kept: Some(&self.kept) }
+    }
+
+    /// Ask the host for the variables that are needed in any case. The others wait for the step that needs them,
+    /// and so does what goes wrong here. Gives the first step that is left to do.
+    pub(crate) fn ask(&mut self, registers: &mut View<'_>) -> usize {
+        let program = self.program;
+        if program.variables.is_empty() || self.host.keeps() == Keeps::NoValues {
+            return 0;
+        }
+        for (at, variable) in program.variables.iter().enumerate() {
+            if variable.slot.is_none() {
+                registers.set(at as u32, Cell::ASK);
+            }
+        }
+        let mut first = 0;
+        for (at, step) in program.steps.iter().enumerate() {
+            match step.code {
+                Code::Assign if program.setup.untyped => {}
+                Code::Load | Code::Assign => {
+                    let Ok(cell) = self.start(step.to, registers) else { continue };
+                    registers.set(step.to, cell);
+                    if at == first && step.code == Code::Load && cell.is_set() {
+                        first += 1;
+                    }
+                }
+                Code::Unless | Code::IfFalse | Code::IfTrue | Code::Fail => break,
+                _ => {}
+            }
+        }
+        first
+    }
+
+    /// Whether the host needs nothing at the end.
+    pub(crate) fn is_done(&self) -> bool {
+        self.host.keeps() != Keeps::AtEnd
+    }
+
+    /// Give the host what was assigned.
+    pub(crate) fn hand_over(&mut self, registers: &View<'_>) {
+        if self.is_done() {
+            return;
+        }
+        let program = self.program;
+        for (at, variable) in program.variables.iter().enumerate() {
+            let cell = registers.get(at as u32);
+            if !variable.assigned || variable.slot.is_some() || !cell.is_set() {
+                continue;
+            }
+            let value = match cell.tag {
+                Tag::Kept => self.kept.take(at as u32),
+                Tag::Slot => self.slots[cell.bits as usize].borrowed(),
+                Tag::Constant => program.texts[cell.bits as usize].borrowed(),
+                _ => cell.scalar().unwrap_or(Value::Empty),
+            };
+            self.host.hand_over(Assigned::Variable(at), value);
+        }
+        for (name, value) in std::mem::take(&mut self.others) {
+            self.host.hand_over(Assigned::Name(name), value);
+        }
     }
 
     /// Do a step that is no jump.
@@ -156,8 +240,8 @@ impl<'a, 'h> Frame<'a, 'h> {
         let kept: &'a Value<'a> = match cell.tag {
             Tag::Slot => &self.slots[at],
             Tag::Constant => &self.program.texts[at],
-            // A variable keeps its value.
-            Tag::Kept if self.is_variable(cell) => {
+            // A variable keeps its value, unless this is the only time that it is read.
+            Tag::Kept if self.is_variable(cell) && !self.is_last(at) => {
                 self.charge(self.kept.get(at as u32).clone_size())?;
                 return Ok(self.kept.get(at as u32).clone());
             }
@@ -168,6 +252,12 @@ impl<'a, 'h> Frame<'a, 'h> {
             self.charge(kept.clone_size())?;
         }
         Ok(kept.borrowed())
+    }
+
+    /// Whether nothing but the step that takes it now needs the value of a variable.
+    fn is_last(&self, variable: usize) -> bool {
+        let variable = &self.program.variables[variable];
+        variable.reads == 1 && !variable.assigned
     }
 
     /// Whether the value of a cell is one that a variable has, and not only the step that takes it.
@@ -201,10 +291,6 @@ impl<'a, 'h> Frame<'a, 'h> {
                 let value = self.host.call(name, values.get(a, &mut spare()))?;
                 self.admit(value.ok_or_else(|| Error::UnknownFunction(name.into()))?)?
             }
-            Code::Read => {
-                let name = &*extra().late[step.b as usize];
-                self.host_value(name)?.ok_or_else(|| Error::UnknownVariable(name.into()))?
-            }
             Code::Tuple => self.tuple(program.many(step), registers)?,
             Code::Join => self.join(program.many(step), registers)?,
             Code::Index => self.index(program.many(step), registers)?,
@@ -233,13 +319,19 @@ impl<'a, 'h> Frame<'a, 'h> {
     fn host_value(&mut self, name: &str) -> Result<Option<Value<'a>>, Error> {
         let value = self.host.get(name)?;
         if let Some(value @ (Value::String(_) | Value::Tuple(_))) = &value {
-            self.given = self.given.saturating_add(value.size());
-            // It gives what it may change as a copy.
-            if self.kept.through {
-                self.charge(value.clone_size())?;
-            }
+            self.admit_text(value)?;
         }
         Ok(value)
+    }
+
+    /// Count a string or a list of the host's.
+    fn admit_text(&mut self, value: &Value<'_>) -> Result<(), Error> {
+        self.given = self.given.saturating_add(value.size());
+        // It gives what it may change as a copy.
+        match self.kept.through {
+            true => self.charge(value.clone_size()),
+            false => Ok(()),
+        }
     }
 
     /// The member of a list that is a string or a list itself. That there is one was seen before.
@@ -341,7 +433,7 @@ impl<'a, 'h> Frame<'a, 'h> {
     /// Make sure that a variable has a value: from an assignment, from its slot, or from the host.
     fn load(&mut self, variable: u32, registers: &View<'_>) -> Result<Cell, Error> {
         match self.start(variable, registers)? {
-            Cell { tag: Tag::Unset, .. } => Err(Error::UnknownVariable(self.name(variable).into())),
+            cell if !cell.is_set() => Err(Error::UnknownVariable(self.name(variable).into())),
             cell => Ok(cell),
         }
     }
@@ -349,19 +441,25 @@ impl<'a, 'h> Frame<'a, 'h> {
     /// The value of a variable, which is the host's if it was not assigned to yet.
     fn start(&mut self, variable: u32, registers: &View<'_>) -> Result<Cell, Error> {
         let cell = registers.get(variable);
-        if cell.tag != Tag::Unset {
+        if cell.tag != Tag::Ask {
             return Ok(cell);
         }
-        Ok(match self.host_value(self.name(variable))? {
-            Some(value) => self.put(variable, value),
-            None => Cell::UNSET,
-        })
+        let Some(value) = self.host.get(self.name(variable))? else { return Ok(Cell::UNSET) };
+        let cell = Cell::of(&value, Tag::Kept, variable as usize);
+        if cell.is_scalar() {
+            // There is nothing in it to drop.
+            std::mem::forget(value);
+            return Ok(cell);
+        }
+        self.admit_text(&value)?;
+        self.kept.put(variable, value, self.program.written);
+        Ok(cell)
     }
 
     fn assign(&mut self, variable: u32, value: Cell, registers: &View<'_>) -> Result<Cell, Error> {
         if !self.program.setup.untyped {
             let old = self.start(variable, registers)?;
-            if old.tag != Tag::Unset {
+            if old.is_set() {
                 let mut spare = spare();
                 let old = self.values().get(old, &mut spare).type_of();
                 keeps_type(old, self.values().get(value, &mut spare))?;

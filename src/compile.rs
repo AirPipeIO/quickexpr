@@ -7,7 +7,7 @@ use crate::frame::fold;
 use crate::program::{Code, Constants, Extra, Input, Named, Program, Setup, Step, Variable, FEW};
 use crate::settings::unknown;
 use crate::stack::Stack;
-use crate::token::{Binary, Lexer, Name, Piece, Source};
+use crate::token::{Binary, Lexer, Piece, Source};
 use crate::tree::{parse, Kind, Tree, Unary};
 use crate::value::Value;
 use crate::values::{spare, Values};
@@ -68,14 +68,15 @@ struct Visit {
 }
 
 /// Names and a number for each. A few are compared one by one, and more are looked up.
-#[derive(Default)]
 struct Table<'t> {
-    few: Vec<(&'t str, u32)>,
+    few: Stack<(&'t str, u32), 8>,
     many: Option<HashMap<&'t str, u32>>,
 }
 
 impl<'t> Table<'t> {
-    const FEW: usize = 16;
+    fn new() -> Self {
+        Self { few: Stack::new(("", 0)), many: None }
+    }
 
     /// The number of a name. Of two with one name, that of the first.
     fn get(&self, name: &str) -> Option<u32> {
@@ -84,7 +85,7 @@ impl<'t> Table<'t> {
     }
 
     fn add(&mut self, name: &'t str, number: u32) {
-        match self.few.len() < Self::FEW {
+        match self.few.len() < 16 {
             true => self.few.push((name, number)),
             false => drop(self.many.get_or_insert_with(HashMap::new).entry(name).or_insert(number)),
         }
@@ -122,10 +123,10 @@ struct Lower<'c> {
     /// How many of them are loaded before the first step.
     loaded: usize,
     operands: Vec<u32>,
-    /// The names that the expression assigns to, and where each is in `variables`.
-    assigned: Table<'c>,
+    /// The names of the variables, and where each is in `variables`.
+    known: Table<'c>,
     variables: Vec<Variable>,
-    states: Vec<State>,
+    states: Stack<State, 8>,
     /// The variables that are certain to have a value by now, in the order they became it.
     certain: Vec<u32>,
     /// The slots that are loaded before the first step, and how many of them are for no variable.
@@ -165,7 +166,7 @@ pub(crate) fn compile(compiler: &Compiler<'_>, parts: &[Part<'_>]) -> Result<Pro
         },
         extra: Extra::default(),
         any_assigned: false,
-        names: Table::default(),
+        names: Table::new(),
         looked: 0,
         items: Stack::new(Item::Register),
         registers: 0,
@@ -174,9 +175,9 @@ pub(crate) fn compile(compiler: &Compiler<'_>, parts: &[Part<'_>]) -> Result<Pro
         texts: Vec::new(),
         loaded: 0,
         operands: Vec::new(),
-        assigned: Table::default(),
+        known: Table::new(),
         variables: Vec::new(),
-        states: Vec::new(),
+        states: Stack::new(State::default()),
         certain: Vec::new(),
         inputs: Stack::new(Input { slot: 0, to: 0 }),
         slots: 0,
@@ -194,6 +195,7 @@ pub(crate) fn compile(compiler: &Compiler<'_>, parts: &[Part<'_>]) -> Result<Pro
     if compiler.strict {
         lower.check(&tree)?;
     }
+    lower.find_read(&mut tree);
     // A part that always fails ends the program: what comes after it is never reached.
     let end = match lower.tree(&tree, root) {
         Ok(()) => lower.operand(),
@@ -256,7 +258,7 @@ impl<'c> Lower<'c> {
     fn check(&mut self, tree: &Tree) -> Result<(), Error> {
         let known = |name: &str| {
             let slot = || self.compiler.names.contains(&name);
-            self.is_assigned(name) || slot() || self.compiler.late_names.contains(&name)
+            self.known.get(name).is_some() || slot() || self.compiler.late_names.contains(&name)
         };
         self.compiler.check(tree, self.lexer, known)
     }
@@ -456,16 +458,12 @@ impl<'c> Lower<'c> {
     }
 
     /// Whether a part needs no steps and cannot fail, so that skipping it would gain nothing.
-    fn is_ready(&mut self, tree: &Tree, mut at: u32) -> bool {
+    fn is_ready(&self, tree: &Tree, mut at: u32) -> bool {
         loop {
             match (tree[at].kind, tree.only(at)) {
                 (Kind::Group, Some(only)) => at = only,
                 (Kind::Group, None) => return tree[at].count == 0,
                 (Kind::Int(_) | Kind::Float(_) | Kind::Boolean(_) | Kind::Text(_) | Kind::Slot(_), _) => return true,
-                (Kind::Read(name), _) => {
-                    let name = self.lexer.name(name);
-                    return !self.is_assigned(name) && self.slot_of(name).is_some();
-                }
                 (Kind::Unary(Unary::Neg), Some(only)) => {
                     return matches!(tree[only].kind, Kind::Int(_) | Kind::Float(_));
                 }
@@ -474,7 +472,7 @@ impl<'c> Lower<'c> {
         }
     }
 
-    /// Find the variables, which have the first registers.
+    /// Find the variables that are assigned to.
     fn find_assigned(&mut self, tree: &Tree) {
         if self.compiler.read_only {
             return;
@@ -482,37 +480,59 @@ impl<'c> Lower<'c> {
         for (at, node) in tree.nodes.iter().enumerate() {
             if let (Kind::Assign(_), Some(target)) = (node.kind, tree.first(at as u32)) {
                 match self.target(tree[target].kind) {
-                    Some(name) => self.add_variable(name),
+                    Some(name) => drop(self.variable(name, true)),
                     None => self.any_assigned = true,
                 }
             }
         }
         if self.any_assigned {
             for name in self.compiler.names {
-                self.add_variable(name);
+                self.variable(name, true);
             }
             for node in &tree.nodes {
                 if let Kind::Read(name) = node.kind {
-                    self.add_variable(self.lexer.name(name));
+                    self.variable(self.lexer.name(name), true);
                 }
             }
             for variable in 0..self.variables.len() as u32 {
                 self.read_slot(variable);
             }
         }
+    }
+
+    /// Give each name that is read its slot or its variable. The variables have the first registers.
+    fn find_read(&mut self, tree: &mut Tree) {
+        for node in &mut tree.nodes {
+            let Kind::Read(name) = node.kind else { continue };
+            let name = self.lexer.name(name);
+            let variable = match self.known.get(name) {
+                Some(variable) => variable,
+                None => match self.slot_of(name) {
+                    Some(slot) => {
+                        node.kind = Kind::Slot(slot);
+                        continue;
+                    }
+                    None => self.variable(name, false),
+                },
+            };
+            self.variables[variable as usize].reads += 1;
+            node.kind = Kind::Variable(variable);
+        }
         self.registers = self.variables.len() as u32;
     }
 
-    /// Add the variable of this name, which starts from its slot if it was given one.
-    fn add_variable(&mut self, name: &'c str) {
-        if self.assigned.get(name).is_some() {
-            return;
+    /// The number of the variable of this name, which starts from its slot if it was given one.
+    fn variable(&mut self, name: &'c str, assigned: bool) -> u32 {
+        if let Some(variable) = self.known.get(name) {
+            return variable;
         }
         let slot = self.slot_of(name);
-        self.assigned.add(name, self.variables.len() as u32);
-        self.variables.push(Variable { name: name.into(), slot });
+        let variable = self.variables.len() as u32;
+        self.known.add(name, variable);
+        self.variables.push(Variable { name: name.into(), slot, assigned, reads: 0 });
         let given = slot.is_some() || self.any_assigned || self.compiler.late_names.contains(&name);
         self.states.push(State { given, certain: slot.is_some(), read: false });
+        variable
     }
 
     /// The first time that a variable is needed, so is the slot it starts from.
@@ -550,24 +570,26 @@ impl<'c> Lower<'c> {
         Ok(())
     }
 
-    /// Copy the variables that wait to be read to registers, but for the last `but` items.
+    /// Copy the variables that wait to be read to registers, but for the last `but` items. Those that are never
+    /// assigned to can wait.
     fn keep_all(&mut self, but: usize) {
-        if !self.variables.is_empty() {
-            self.keep(but, |_| true);
+        if self.variables.is_empty() {
+            return;
         }
-    }
-
-    fn keep(&mut self, but: usize, which: impl Fn(u32) -> bool) {
         for at in 0..self.items.len().saturating_sub(but) {
             if let Item::Variable(variable) = self.items[at] {
-                if which(variable) {
-                    let to = self.variables.len() as u32 + at as u32;
-                    self.step(Code::Copy, to, Some(variable), None);
-                    self.registers = self.registers.max(to + 1);
-                    self.items[at] = Item::Register;
+                if self.variables[variable as usize].assigned {
+                    self.keep_one(at, variable);
                 }
             }
         }
+    }
+
+    fn keep_one(&mut self, at: usize, variable: u32) {
+        let to = self.variables.len() as u32 + at as u32;
+        self.step(Code::Copy, to, Some(variable), None);
+        self.registers = self.registers.max(to + 1);
+        self.items[at] = Item::Register;
     }
 
     /// The name that an assignment to this is to, if it is known before the evaluation.
@@ -577,11 +599,6 @@ impl<'c> Lower<'c> {
             Kind::Text(text) if !text.escaped => self.lexer.source.text.get(text.start as usize..text.end as usize),
             _ => None,
         }
-    }
-
-    /// Whether the expression may assign to this name.
-    fn is_assigned(&self, name: &str) -> bool {
-        self.assigned.get(name).is_some()
     }
 
     fn slot_of(&mut self, name: &str) -> Option<u32> {
@@ -866,7 +883,12 @@ impl<'c> Lower<'c> {
             // An assignment to more than a name: the name is a string then.
             Kind::Write(name) => self.push_constant(self.lexer.name(name).to_string().into()),
             Kind::Slot(slot) => self.slot(slot),
-            Kind::Read(name) => self.read(name)?,
+            Kind::Variable(variable) => {
+                self.load(variable)?;
+                self.items.push(Item::Variable(variable));
+            }
+            // Every name that is read has become one of the two above.
+            Kind::Read(_) => {}
             Kind::Template(text, first) => {
                 let source = self.lexer.source;
                 let mut pieces = 0;
@@ -939,27 +961,11 @@ impl<'c> Lower<'c> {
         self.push_register();
     }
 
-    fn read(&mut self, name: Name) -> Result<(), Error> {
-        let name = self.lexer.name(name);
-        if let Some(variable) = self.assigned.get(name) {
-            self.load(variable)?;
-            self.items.push(Item::Variable(variable));
-        } else if let Some(slot) = self.slot_of(name) {
-            self.slot(slot);
-        } else {
-            self.setup.deep = true;
-            self.extra.late.push(name.into());
-            self.step_with(Code::Read, self.next(), None, self.extra.late.len() as u32 - 1);
-            self.push_register();
-        }
-        Ok(())
-    }
-
     fn assign(&mut self, tree: &Tree, at: u32, operator: Option<Binary>, takes: Result<(), Error>) -> Result<(), Error> {
         takes?;
         // The last two items are the name and the value. What waits below them was read before this.
         let name = tree.first(at).and_then(|target| self.target(tree[target].kind));
-        let Some(variable) = name.and_then(|name| self.assigned.get(name)) else {
+        let Some(variable) = name.and_then(|name| self.known.get(name)) else {
             self.keep_all(2);
             let (value, name) = (self.many(1), self.many(1));
             let [value, name] = [value, name].map(|at| self.operands[at as usize]);
@@ -970,7 +976,11 @@ impl<'c> Lower<'c> {
             self.push_cell(Cell::EMPTY);
             return Ok(());
         };
-        self.keep(2, |waits| waits == variable);
+        for at in 0..self.items.len().saturating_sub(2) {
+            if matches!(self.items[at], Item::Variable(waits) if waits == variable) {
+                self.keep_one(at, variable);
+            }
+        }
         self.read_slot(variable);
         if operator.is_some() {
             self.load(variable)?;

@@ -166,7 +166,8 @@ pub const MAX_BUILT_BYTES: usize = 64 << 20;
 /// [`Compiler::max_nesting`] says otherwise.
 pub const MAX_NESTING: usize = 256;
 
-use source::{Reader, Writer};
+use frame::Assigned;
+use source::{Collector, Reader, Writer};
 
 /// Compile and evaluate an expression once. For one that is evaluated more often keep the [`Expr`].
 ///
@@ -299,7 +300,20 @@ impl Expr {
     /// # Ok::<(), quickexpr::Error>(())
     /// ```
     pub fn eval_mut<S: Store + ?Sized>(&self, store: &mut S) -> Result<Value<'_>, Error> {
-        self.0.run_with(&[], &mut Writer(store))
+        if !store.is_plain() {
+            return self.0.run_with(&[], &mut Writer(store));
+        }
+        let mut collector = Collector { store: &*store, assigned: Vec::new() };
+        let result = self.0.run_with(&[], &mut collector).map(Value::into_owned);
+        // What borrows from the store is copied before the store changes.
+        let assigned: Vec<_> = collector.assigned.into_iter().map(|(to, value)| (to, value.into_owned())).collect();
+        for (to, value) in assigned {
+            match to {
+                Assigned::Variable(variable) => store.set(&self.0.variables[variable].name, value)?,
+                Assigned::Name(name) => store.set(&name, value)?,
+            }
+        }
+        result
     }
 
     /// Evaluate with a float for each slot, to a number. The result is the one that [`eval`](Expr::eval) gives

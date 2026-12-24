@@ -90,7 +90,7 @@ impl Program {
                 return Ok(value);
             }
         }
-        self.go_on(slots, Some(stop), registers, &mut Nobody)
+        self.go_on(Frame::new(self, slots, &mut Nobody), slots, stop, registers)
     }
 
     /// Evaluate to a boolean.
@@ -119,6 +119,9 @@ impl Program {
         if slots.len() < self.needs {
             return Err(self.missing(slots.len()));
         }
+        if let Constants::Few(registers) = &self.constants {
+            return self.run_host(slots, registers.clone(), host);
+        }
         let mut registers = Few::<SOME>::new();
         let (mut tags, mut bits);
         let mut registers = match self.registers <= SOME {
@@ -129,33 +132,52 @@ impl Program {
             }
         };
         self.start_constants(&mut registers);
+        self.run_host(slots, registers, host)
+    }
+
+    #[inline(always)]
+    fn run_host<'a>(
+        &'a self,
+        slots: &'a [Value<'a>],
+        mut registers: impl Registers,
+        host: &mut dyn Host<'a>,
+    ) -> Result<Value<'a>, Error> {
         self.start(slots, &mut registers);
-        self.go_on(slots, None, registers, host)
+        let mut frame = Frame::new(self, slots, host);
+        let first = frame.ask(&mut registers.view());
+        let stop = self.steps(first, slots, Some(&frame.kept), &mut registers);
+        if let Ok(end) = stop {
+            if let (Some(value), true) = (end.scalar(), frame.is_done()) {
+                return Ok(value);
+            }
+        }
+        self.go_on(frame, slots, stop, registers.view())
     }
 
     /// Do the steps that make strings and lists or that ask the host, and between them the others as before.
-    /// `stop` says how far the evaluation came without this, if it did.
+    /// `stop` says how far the evaluation came without this.
     #[inline(never)]
     fn go_on<'a>(
         &'a self,
+        mut frame: Frame<'a, '_>,
         slots: &'a [Value<'a>],
-        stop: Option<Result<Cell, usize>>,
+        mut stop: Result<Cell, usize>,
         mut registers: View<'_>,
-        host: &mut dyn Host<'a>,
     ) -> Result<Value<'a>, Error> {
-        let mut frame = Frame::new(self, slots, host);
-        let mut stop = stop.unwrap_or_else(|| self.steps(0, slots, Some(&frame.kept), &mut registers));
-        loop {
-            match stop {
-                Ok(end) => return frame.take(end).map_err(|error| self.locate(self.steps.len(), error)),
-                Err(at) => {
-                    let step = self.steps[at];
-                    let cell = frame.step(step, &mut registers).map_err(|error| self.locate(at, error))?;
-                    registers.set(step.to, cell);
-                    stop = self.steps(at + 1, slots, Some(&frame.kept), &mut registers);
-                }
+        let (at, result) = loop {
+            let at = match stop {
+                Ok(end) => break (self.steps.len(), frame.take(end)),
+                Err(at) => at,
+            };
+            let step = self.steps[at];
+            match frame.step(step, &mut registers) {
+                Ok(cell) => registers.set(step.to, cell),
+                Err(error) => break (at, Err(error)),
             }
-        }
+            stop = self.steps(at + 1, slots, Some(&frame.kept), &mut registers);
+        };
+        frame.hand_over(&registers);
+        result.map_err(|error| self.locate(at, error))
     }
 
     /// An error of the step at this place, with its place if it is to have one.
@@ -213,6 +235,7 @@ impl Program {
                 Code::Contains => self.contains(slots, kept, a, b),
                 Code::CaseIs => self.case_is(slots, kept, step, a, b),
                 Code::CaseIsNot => self.case_is(slots, kept, step, a, b).map(|is| Cell::boolean(is.bits == 0)),
+                Code::Load if registers.get(step.to).is_set() => continue,
                 Code::Slot => Some(self.slot(slots, step.b)),
                 Code::Constant => Some(self.constant(step.b)),
             });
@@ -379,7 +402,7 @@ pub(crate) fn easy(program: &Program, step: Step, a: Cell, b: Cell, values: Valu
         Code::Load | Code::Assign => {
             let old = registers.get(step.to);
             match step.code {
-                Code::Load if old.tag != Tag::Unset => old,
+                Code::Load if old.is_set() => old,
                 Code::Assign if values.kept.is_some_and(|kept| kept.through) => return Ok(None),
                 // A variable keeps its type.
                 Code::Assign if a.tag != Tag::Kept && (old.tag == Tag::Unset || program.setup.untyped || old.tag == a.tag && a.scalar().is_some()) => a,

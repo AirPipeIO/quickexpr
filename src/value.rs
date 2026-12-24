@@ -144,26 +144,16 @@ impl<'a> Value<'a> {
 
     /// The same value, holding copies of any text it borrowed.
     pub fn into_owned(self) -> Value<'static> {
+        // As many lists inside each other as recursion is certain to have the stack for.
+        self.own(32)
+    }
+
+    fn own(self, depth: usize) -> Value<'static> {
         match self {
             Value::String(s) => Value::String(Cow::Owned(s.into_owned())),
-            Value::Tuple(t) if !has_list(&t) => Value::Tuple(t.into_iter().map(Value::into_owned).collect()),
-            Value::Tuple(t) => {
-                let mut open = vec![(t.into_iter(), Vec::new())];
-                loop {
-                    let Some((rest, made)) = open.last_mut() else { return Value::Empty };
-                    match rest.next() {
-                        Some(Value::Tuple(inner)) if has_list(&inner) => open.push((inner.into_iter(), Vec::new())),
-                        Some(value) => made.push(value.into_owned()),
-                        None => {
-                            let made = open.pop().map_or(Value::Empty, |(_, made)| Value::Tuple(made));
-                            match open.last_mut() {
-                                Some((_, outer)) => outer.push(made),
-                                None => return made,
-                            }
-                        }
-                    }
-                }
-            }
+            // This takes no memory: the values stay where they are.
+            Value::Tuple(t) if depth > 0 => Value::Tuple(t.into_iter().map(|value| value.own(depth - 1)).collect()),
+            Value::Tuple(t) => own_deep(t),
             v => v.scalar(),
         }
     }
@@ -236,6 +226,25 @@ impl<'a> Value<'a> {
 /// list inside another. There is a way without memory of its own for lists that have none.
 fn has_list(list: &[Value<'_>]) -> bool {
     list.iter().any(|value| matches!(value, Value::Tuple(_)))
+}
+
+/// [`Value::into_owned`] for a list, without recursion.
+fn own_deep(list: Vec<Value<'_>>) -> Value<'static> {
+    let mut open = vec![(list.into_iter(), Vec::new())];
+    loop {
+        let Some((rest, made)) = open.last_mut() else { return Value::Empty };
+        match rest.next() {
+            Some(Value::Tuple(inner)) if has_list(&inner) => open.push((inner.into_iter(), Vec::new())),
+            Some(value) => made.push(value.own(1)),
+            None => {
+                let made = open.pop().map_or(Value::Empty, |(_, made)| Value::Tuple(made));
+                match open.last_mut() {
+                    Some((_, outer)) => outer.push(made),
+                    None => return made,
+                }
+            }
+        }
+    }
 }
 
 /// A copy of a list, its values made by `copy_one`, which is only given lists that have none in them.

@@ -91,6 +91,17 @@ fn main() {
                 _ => unreachable!(),
             }
         }
+        "quickexpr-map" => {
+            use quickexpr::{Expr, Value, Variables};
+            let text = sq("math::sqrt");
+            let make = || Expr::new(black_box(&text)).unwrap();
+            let e = make();
+            let v = |v: V| match v { I(i) => Value::Int(i), F(f) => Value::Float(f), S(s) => Value::from(s) };
+            let sources: [Variables; 2] = std::array::from_fn(|i| case.names.iter().zip(&case.values[i]).map(|(k, x)| (*k, v(*x))).collect());
+            go(&a[3], n, &mut || { black_box(make()); }, &mut |i| {
+                match e.eval_with(black_box(&sources[i & 1])).unwrap() { Value::Float(f) => f, Value::Int(i) => i as f64, Value::Boolean(b) => b as u8 as f64, _ => f64::NAN }
+            });
+        }
         "quickexpr-floats" => {
             if !case.number { return println!("-"); }
             let text = sq("math::sqrt");
