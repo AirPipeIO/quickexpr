@@ -33,32 +33,32 @@ meval 0.2.0, exmex 0.22.0, rhai 1.27.0, cel 0.16.1 and zen-expression 2.1.8.
 
 | | tiny | four | hypot | long | ints | cmp | rule | roles |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| quickexpr | 53 | 73 | 60 | 1,258 | 46 | 36 | 69 | 94 |
-| quickexpr, by name | 116 | 293 | 187 | 1,662 | 174 | 104 | 190 | 169 |
-| quickexpr, floats | 16 | 23 | 24 | 427 | 17 | - | - | - |
-| quickexpr, columns | 1.3 | 3.9 | 7.1 | 85 | 1.5 | - | - | - |
-| evalexpr | 396 | 888 | 657 | 24,681 | 419 | 272 | 509 | 613 |
-| fasteval | 25 | 92 | 139 | 5,812 | 40 | - | - | - |
-| fasteval, `unsafe-vars` | 16 | 42 | 117 | 2,263 | 18 | - | - | - |
-| meval | 33 | 72 | 111 | 3,128 | 41 | - | - | - |
-| exmex | 33 | 44 | 99 | 1,964 | 33 | - | - | - |
-| rhai | 281 | 614 | 783 | - | 334 | 216 | 427 | 467 |
-| cel | 207 | 567 | - | 14,578 | 310 | 283 | 526 | 344 |
-| zen-expression | 244 | 435 | 26,827 | 11,770 | 225 | 100 | 189 | 220 |
+| quickexpr | 19 | 42 | 38 | 1,199 | 24 | 18 | 37 | 50 |
+| quickexpr, by name | 78 | 182 | 117 | 1,508 | 108 | 73 | 108 | 97 |
+| quickexpr, floats | 8.8 | 14 | 14 | 696 | 9.7 | - | - | - |
+| quickexpr, columns | 0.8 | 2.0 | 4.3 | 44 | 0.9 | - | - | - |
+| evalexpr | 221 | 519 | 389 | 14,174 | 263 | 158 | 319 | 373 |
+| fasteval | 13 | 53 | 77 | 2,766 | 18 | - | - | - |
+| fasteval, `unsafe-vars` | 8.2 | 20 | 67 | 1,144 | 9.0 | - | - | - |
+| meval | 19 | 45 | 64 | 1,304 | 23 | - | - | - |
+| exmex | 27 | 30 | 56 | 1,328 | 27 | - | - | - |
+| rhai | 188 | 373 | 491 | - | 207 | 142 | 254 | 290 |
+| cel | 137 | 400 | - | 9,637 | 192 | 173 | 303 | 219 |
+| zen-expression | 175 | 297 | 7,884 | 7,238 | 161 | 63 | 118 | 147 |
 
 ### Compile, in nanoseconds
 
 | | tiny | four | hypot | long | ints | cmp | rule | roles |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| quickexpr | 486 | 854 | 710 | 22,911 | 525 | 413 | 793 | 1,113 |
-| quickexpr, by name | 594 | 1,201 | 905 | 22,966 | 653 | 464 | 966 | 1,154 |
-| evalexpr | 933 | 2,125 | 2,122 | 75,538 | 1,470 | 755 | 1,657 | 2,286 |
-| fasteval | 637 | 1,087 | 971 | 46,390 | 737 | - | - | - |
-| meval | 484 | 1,059 | 1,000 | 34,784 | 490 | - | - | - |
-| exmex | 776 | 1,355 | 1,168 | 43,294 | 803 | - | - | - |
-| rhai | 1,541 | 2,971 | 2,709 | - | 1,948 | 1,268 | 2,430 | 3,740 |
-| cel | 17,711 | 33,772 | - | 741,236 | 16,576 | 11,749 | 24,647 | 39,247 |
-| zen-expression | 731 | 1,344 | 1,173 | 33,603 | 701 | 442 | 984 | 1,589 |
+| quickexpr | 224 | 373 | 332 | 9,191 | 239 | 194 | 371 | 507 |
+| quickexpr, by name | 256 | 494 | 396 | 9,303 | 296 | 221 | 452 | 562 |
+| evalexpr | 599 | 1,306 | 1,191 | 48,281 | 758 | 440 | 977 | 1,470 |
+| fasteval | 363 | 697 | 611 | 24,780 | 392 | - | - | - |
+| meval | 253 | 639 | 583 | 18,983 | 268 | - | - | - |
+| exmex | 469 | 741 | 657 | 12,412 | 490 | - | - | - |
+| rhai | 1,000 | 1,780 | 1,689 | - | 1,107 | 790 | 1,506 | 2,265 |
+| cel | 8,571 | 15,328 | - | 390,984 | 8,172 | 6,034 | 11,391 | 17,113 |
+| zen-expression | 294 | 540 | 508 | 16,712 | 305 | 195 | 400 | 651 |
 
 ### Memory
 
@@ -122,9 +122,9 @@ What drives these numbers:
 
 | Geometric means | evalexpr 14.0.0 | evalexpr 11.3.1 |
 |---|---|---|
-| Evaluating | 6.6x faster | 6.6x faster |
-| Evaluating, without `contains` | 5.7x faster | 5.7x faster |
-| Compiling | 2.6x faster | 2.5x faster |
+| Evaluating | 6.3x faster | 6.3x faster |
+| Evaluating, without `contains` | 5.2x faster | 5.2x faster |
+| Compiling | 3.0x faster | 3.0x faster |
 
 14.0.0 was the latest version in December 2026. 11.3.1 is the last one under the MIT licence, and the one whose language
 this crate has. "Faster" compares with the faster of the two evalexpr columns:
@@ -137,69 +137,69 @@ this crate has. "Faster" compares with the faster of the two evalexpr columns:
 
 | Evaluate, compiled once | evalexpr, `HashMapContext` | evalexpr, context by hand | quickexpr | Faster |
 |---|---|---|---|---|
-| `age >= 18` | 287 ns | 192 ns | 48 ns | 4.0x |
-| `plan == "pro"` | 345 ns | 230 ns | 76 ns | 3.0x |
-| `price * qty` | 333 ns | 177 ns | 48 ns | 3.7x |
-| `round(price * 1.1 * 100) / 100` | 520 ns | 453 ns | 65 ns | 7.0x |
-| `role == "admin" \|\| role == "editor" && owner` | 593 ns | 399 ns | 93 ns | 4.3x |
-| `contains(("free", "pro", "team"), plan)` | 1,598 ns | 1,524 ns | 66 ns | 23.2x |
-| `str::to_lowercase(email) == "ada@example.com"` | 440 ns | 334 ns | 71 ns | 4.7x |
-| `total = price * qty; total > 100 && total < 500` | 1,031 ns | 800 ns | 81 ns | 9.9x |
-| 150 operands, 4 variables, `+ - * /` | 24,127 ns | 21,536 ns | 1,243 ns | 17.3x |
+| `age >= 18` | 155 ns | 105 ns | 27 ns | 3.9x |
+| `plan == "pro"` | 163 ns | 100 ns | 33 ns | 3.0x |
+| `price * qty` | 208 ns | 108 ns | 28 ns | 3.9x |
+| `round(price * 1.1 * 100) / 100` | 326 ns | 271 ns | 40 ns | 6.8x |
+| `role == "admin" \|\| role == "editor" && owner` | 352 ns | 227 ns | 55 ns | 4.2x |
+| `contains(("free", "pro", "team"), plan)` | 1,112 ns | 1,032 ns | 37 ns | 27.8x |
+| `str::to_lowercase(email) == "ada@example.com"` | 269 ns | 206 ns | 42 ns | 5.0x |
+| `total = price * qty; total > 100 && total < 500` | 609 ns | 453 ns | 52 ns | 8.8x |
+| 150 operands, 4 variables, `+ - * /` | 14,245 ns | 11,419 ns | 1,216 ns | 9.4x |
 
 | Compile | evalexpr | quickexpr | Faster |
 |---|---|---|---|
-| `age >= 18` | 871 ns | 426 ns | 2.0x |
-| `plan == "pro"` | 931 ns | 586 ns | 1.6x |
-| `price * qty` | 1,093 ns | 486 ns | 2.2x |
-| `round(price * 1.1 * 100) / 100` | 2,734 ns | 825 ns | 3.3x |
-| `role == "admin" \|\| role == "editor" && owner` | 2,556 ns | 1,053 ns | 2.4x |
-| `contains(("free", "pro", "team"), plan)` | 3,174 ns | 1,152 ns | 2.8x |
-| `str::to_lowercase(email) == "ada@example.com"` | 2,289 ns | 747 ns | 3.1x |
-| `total = price * qty; total > 100 && total < 500` | 4,723 ns | 2,199 ns | 2.1x |
-| 150 operands, 4 variables, `+ - * /` | 109,347 ns | 26,837 ns | 4.1x |
-| evalexpr's benchmark: 300 small expressions | 431,557 ns | 203,171 ns | 2.1x |
-| evalexpr's benchmark: a chain of them, 3,900 characters | 564,818 ns | 208,816 ns | 2.7x |
-| evalexpr's benchmark: one deep expression, 3,900 characters | 494,671 ns | 131,533 ns | 3.8x |
+| `age >= 18` | 513 ns | 217 ns | 2.4x |
+| `plan == "pro"` | 531 ns | 305 ns | 1.7x |
+| `price * qty` | 638 ns | 225 ns | 2.8x |
+| `round(price * 1.1 * 100) / 100` | 1,639 ns | 404 ns | 4.1x |
+| `role == "admin" \|\| role == "editor" && owner` | 1,555 ns | 503 ns | 3.1x |
+| `contains(("free", "pro", "team"), plan)` | 1,903 ns | 638 ns | 3.0x |
+| `str::to_lowercase(email) == "ada@example.com"` | 1,296 ns | 393 ns | 3.3x |
+| `total = price * qty; total > 100 && total < 500` | 2,763 ns | 1,170 ns | 2.4x |
+| 150 operands, 4 variables, `+ - * /` | 57,478 ns | 9,597 ns | 6.0x |
+| evalexpr's benchmark: 300 small expressions | 257,964 ns | 99,998 ns | 2.6x |
+| evalexpr's benchmark: a chain of them, 3,900 characters | 283,388 ns | 108,628 ns | 2.6x |
+| evalexpr's benchmark: one deep expression, 3,900 characters | 268,528 ns | 59,891 ns | 4.5x |
 
 | Regular expressions | evalexpr, `HashMapContext` | evalexpr, context by hand | quickexpr | Faster |
 |---|---|---|---|---|
-| `str::regex_matches(email, "^[a-z0-9._-]+@[a-z0-9-]+[.][a-z.]+$")` | 28,305 ns | 27,254 ns | 120 ns | 226x |
-| `str::regex_replace(text, "[0-9]{4,}", "****")` | 124,399 ns | 120,705 ns | 402 ns | 301x |
+| `str::regex_matches(email, "^[a-z0-9._-]+@[a-z0-9-]+[.][a-z.]+$")` | 14,787 ns | 14,553 ns | 73 ns | 199x |
+| `str::regex_replace(text, "[0-9]{4,}", "****")` | 58,254 ns | 57,829 ns | 221 ns | 262x |
 
 ### Against evalexpr 11.3.1
 
 | Evaluate, compiled once | evalexpr, `HashMapContext` | evalexpr, context by hand | quickexpr | Faster |
 |---|---|---|---|---|
-| `age >= 18` | 274 ns | 197 ns | 49 ns | 4.0x |
-| `plan == "pro"` | 266 ns | 182 ns | 63 ns | 2.9x |
-| `price * qty` | 373 ns | 201 ns | 54 ns | 3.7x |
-| `round(price * 1.1 * 100) / 100` | 626 ns | 516 ns | 75 ns | 6.9x |
-| `role == "admin" \|\| role == "editor" && owner` | 606 ns | 418 ns | 103 ns | 4.1x |
-| `contains(("free", "pro", "team"), plan)` | 1,839 ns | 1,732 ns | 76 ns | 22.8x |
-| `str::to_lowercase(email) == "ada@example.com"` | 533 ns | 460 ns | 94 ns | 4.9x |
-| `total = price * qty; total > 100 && total < 500` | 1,006 ns | 809 ns | 81 ns | 10.0x |
-| 150 operands, 4 variables, `+ - * /` | 24,255 ns | 22,043 ns | 1,237 ns | 17.8x |
+| `age >= 18` | 153 ns | 102 ns | 27 ns | 3.8x |
+| `plan == "pro"` | 153 ns | 99 ns | 33 ns | 3.0x |
+| `price * qty` | 204 ns | 105 ns | 28 ns | 3.8x |
+| `round(price * 1.1 * 100) / 100` | 323 ns | 273 ns | 39 ns | 6.9x |
+| `role == "admin" \|\| role == "editor" && owner` | 348 ns | 232 ns | 57 ns | 4.1x |
+| `contains(("free", "pro", "team"), plan)` | 1,086 ns | 1,032 ns | 37 ns | 28.2x |
+| `str::to_lowercase(email) == "ada@example.com"` | 266 ns | 208 ns | 41 ns | 5.1x |
+| `total = price * qty; total > 100 && total < 500` | 618 ns | 460 ns | 53 ns | 8.8x |
+| 150 operands, 4 variables, `+ - * /` | 14,476 ns | 11,746 ns | 1,219 ns | 9.6x |
 
 | Compile | evalexpr | quickexpr | Faster |
 |---|---|---|---|
-| `age >= 18` | 1,000 ns | 517 ns | 1.9x |
-| `plan == "pro"` | 1,009 ns | 694 ns | 1.5x |
-| `price * qty` | 1,038 ns | 491 ns | 2.1x |
-| `round(price * 1.1 * 100) / 100` | 2,997 ns | 933 ns | 3.2x |
-| `role == "admin" \|\| role == "editor" && owner` | 2,790 ns | 1,085 ns | 2.6x |
-| `contains(("free", "pro", "team"), plan)` | 3,126 ns | 1,121 ns | 2.8x |
-| `str::to_lowercase(email) == "ada@example.com"` | 2,253 ns | 781 ns | 2.9x |
-| `total = price * qty; total > 100 && total < 500` | 4,146 ns | 2,095 ns | 2.0x |
-| 150 operands, 4 variables, `+ - * /` | 109,766 ns | 27,105 ns | 4.0x |
-| evalexpr's benchmark: 300 small expressions | 439,262 ns | 198,915 ns | 2.2x |
-| evalexpr's benchmark: a chain of them, 3,900 characters | 488,930 ns | 190,709 ns | 2.6x |
-| evalexpr's benchmark: one deep expression, 3,900 characters | 413,344 ns | 128,795 ns | 3.2x |
+| `age >= 18` | 504 ns | 207 ns | 2.4x |
+| `plan == "pro"` | 530 ns | 314 ns | 1.7x |
+| `price * qty` | 630 ns | 216 ns | 2.9x |
+| `round(price * 1.1 * 100) / 100` | 1,663 ns | 393 ns | 4.2x |
+| `role == "admin" \|\| role == "editor" && owner` | 1,636 ns | 492 ns | 3.3x |
+| `contains(("free", "pro", "team"), plan)` | 1,861 ns | 654 ns | 2.8x |
+| `str::to_lowercase(email) == "ada@example.com"` | 1,282 ns | 397 ns | 3.2x |
+| `total = price * qty; total > 100 && total < 500` | 2,733 ns | 1,162 ns | 2.4x |
+| 150 operands, 4 variables, `+ - * /` | 56,655 ns | 9,644 ns | 5.9x |
+| evalexpr's benchmark: 300 small expressions | 252,296 ns | 98,449 ns | 2.6x |
+| evalexpr's benchmark: a chain of them, 3,900 characters | 284,652 ns | 111,819 ns | 2.5x |
+| evalexpr's benchmark: one deep expression, 3,900 characters | 265,634 ns | 60,499 ns | 4.4x |
 
 | Regular expressions | evalexpr, `HashMapContext` | evalexpr, context by hand | quickexpr | Faster |
 |---|---|---|---|---|
-| `str::regex_matches(email, "^[a-z0-9._-]+@[a-z0-9-]+[.][a-z.]+$")` | 26,976 ns | 25,736 ns | 111 ns | 231x |
-| `str::regex_replace(text, "[0-9]{4,}", "****")` | 124,297 ns | 121,453 ns | 404 ns | 300x |
+| `str::regex_matches(email, "^[a-z0-9._-]+@[a-z0-9-]+[.][a-z.]+$")` | 14,650 ns | 14,536 ns | 71 ns | 205x |
+| `str::regex_replace(text, "[0-9]{4,}", "****")` | 59,110 ns | 58,662 ns | 224 ns | 262x |
 
 What drives these numbers:
 
@@ -217,13 +217,13 @@ strings unless it is told otherwise.
 
 ## How it was measured
 
-One core of an Intel Xeon E5-2699 v4, built with stable Rust in release mode, as `vm.sh` does it. The machine did
+One core of an AMD EPYC 9J14, built with stable Rust in release mode, as `vm.sh` does it. The machine did
 other work at the same time. A time against evalexpr is the median of 150 samples of at least a millisecond, taken from
 both crates in turn. In the tables of all the crates it is the least of ten medians, one from each of ten passes over the
 whole table. All must give the same answers, to twelve digits, before anything is timed.
 
 Each version of evalexpr was run three times, and the tables are the middle run. The mean for evaluating was
-6.6x to 6.7x with 14.0.0 and 6.6x in each run with 11.3.1.
+6.2x to 6.3x with 14.0.0 and 6.3x in each run with 11.3.1.
 
 `others/table.sh <program> eval instructions` counts instructions with valgrind instead, which gives the same number at
 every run on one machine, whatever else that is doing. `instructions/run.sh` does so for changes to this crate.
