@@ -1,4 +1,4 @@
-//! `Expr::eval_floats` gives what `Expr::eval` gives.
+//! `Expr::eval_floats` gives what `Expr::eval` gives, and `Expr::eval_columns` gives that for each row.
 
 use quickexpr::{Compiler, Error, Value};
 
@@ -90,6 +90,58 @@ fn floats_give_what_values_give() {
         good += check(&text, &slots) as usize;
     }
     assert!(good > count / 3, "only {good} of {count} give a number");
+}
+
+/// The same bit by bit, but for `nan`, and errors by their text.
+fn same<T>(a: &Result<T, Error>, b: &Result<T, Error>, numbers: impl Fn(&T) -> Vec<f64>) -> bool {
+    match (a, b) {
+        (Ok(a), Ok(b)) => numbers(a).iter().zip(numbers(b)).all(|(a, b)| a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan()),
+        (Err(a), Err(b)) => format!("{a:?}") == format!("{b:?}"),
+        _ => false,
+    }
+}
+
+#[test]
+fn columns_give_what_each_row_gives() {
+    let mut random = Random(0x2545_f491_4f6c_dd1d);
+    let numbers = [0.0, -0.0, 1.0, -1.0, 2.5, 0.1, 3.0, 1e300, -1e300, 1e-300, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 7.75];
+    let count = if cfg!(debug_assertions) { 4_000 } else { 60_000 };
+    let plain = Compiler::new().names(&NAMES);
+    let mut good = 0;
+    for turn in 0..count {
+        let text = random.chain();
+        let compiler = [plain, plain.short_circuit(), plain.decimal(), plain.float_division()][turn % 4];
+        let Ok(expr) = compiler.compile(&text) else { continue };
+        let rows = [0, 1, 3, 63, 64, 65, 200][random.below(7)];
+        let columns = NAMES.map(|_| (0..rows).map(|_| numbers[random.below(numbers.len())]).collect::<Vec<_>>());
+        let expected: Result<Vec<f64>, Error> = (0..rows).map(|row| expr.eval_floats(&columns.each_ref().map(|column| column[row]))).collect();
+        let mut results = vec![9.0; rows];
+        let given = expr.eval_columns(&columns.each_ref().map(|column| &column[..]), &mut results).map(|()| results);
+        assert!(same(&given, &expected, Vec::clone), "{text} with {columns:?}: {given:?} instead of {expected:?}");
+        good += usize::from(given.is_ok());
+    }
+    assert!(good > count / 4, "only {good} of {count} give numbers");
+}
+
+#[test]
+fn columns_have_to_be_there() {
+    let expr = Compiler::new().names(&NAMES).compile("a + c").unwrap();
+    let column = [1.0, 2.0, 3.0];
+    let mut results = [0.0; 3];
+    assert_eq!(expr.eval_columns(&[&column, &column], &mut results), Err(Error::MissingSlot(2)));
+    let error = expr.eval_columns(&[&column, &column, &column[..2]], &mut results).unwrap_err();
+    assert_eq!(error, Error::ColumnLength { slot: 2, expected: 3, actual: 2 });
+    assert_eq!(error.to_string(), "the column for slot 2 has 2 values where 3 were expected");
+    // One that is not read can be empty.
+    assert_eq!(expr.eval_columns(&[&column, &[], &column], &mut results), Ok(()));
+    assert_eq!(results, [2.0, 4.0, 6.0]);
+    // The same where each row is evaluated by itself.
+    let quick = Compiler::new().names(&NAMES).short_circuit().compile("if(a > 1, a + c, 0.5)").unwrap();
+    assert_eq!(quick.eval_columns(&[&column, &[], &column], &mut results), Ok(()));
+    assert_eq!(results, [0.5, 4.0, 6.0]);
+    let none = Compiler::new().compile("1 + 2").unwrap();
+    assert_eq!(none.eval_columns(&[], &mut results), Ok(()));
+    assert_eq!(results, [3.0; 3]);
 }
 
 #[test]

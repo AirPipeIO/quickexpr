@@ -36,7 +36,7 @@ enum What<'c> {
     Late(&'c str),
 }
 
-type Waits<'c> = Stack<Wait<'c>, 8>;
+type Waits<'c> = Stack<Wait<'c>, 4>;
 
 /// Registers up to this are for the variables, whose number is only known at the end.
 const VARIABLES: u32 = 1 << 20;

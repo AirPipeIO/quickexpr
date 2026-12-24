@@ -116,6 +116,32 @@ impl Program {
         }
     }
 
+    /// Evaluate with a column of floats for each slot, to a number for each row.
+    pub(crate) fn run_columns(&self, columns: &[&[f64]], results: &mut [f64]) -> Result<(), Error> {
+        if columns.len() < self.needs {
+            return Err(self.missing(columns.len()));
+        }
+        let short = self.reads().find(|slot| columns[*slot].len() != results.len());
+        if let Some(slot) = short {
+            return Err(Error::ColumnLength { slot, expected: results.len(), actual: columns[slot].len() });
+        }
+        if let Some(floats) = self.floats.get_or_init(|| Floats::new(self).map(Box::new)) {
+            if floats.is_even() {
+                floats.columns(columns, results);
+                return Ok(());
+            }
+        }
+        let mut slots = vec![0.0; columns.len()];
+        for (row, result) in results.iter_mut().enumerate() {
+            for (slot, column) in slots.iter_mut().zip(columns) {
+                // Of a column that is not read any length will do.
+                *slot = column.get(row).copied().unwrap_or(0.0);
+            }
+            *result = self.run_floats(&slots)?;
+        }
+        Ok(())
+    }
+
     #[inline(never)]
     fn run_floats_as_values(&self, slots: &[f64]) -> Result<f64, Error> {
         let slots: Vec<_> = slots.iter().map(|slot| Value::Float(*slot)).collect();

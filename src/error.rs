@@ -38,6 +38,15 @@ pub enum Error {
     /// The expression reads a slot that the evaluation gave no value for. Checked before anything
     /// is evaluated.
     MissingSlot(usize),
+    /// A column for [`eval_columns`](crate::Expr::eval_columns) that has not one value for each result.
+    ColumnLength {
+        /// The slot that it is for.
+        slot: usize,
+        /// The number of results.
+        expected: usize,
+        /// The number of its values.
+        actual: usize,
+    },
 
     /// A `(` that is never closed.
     UnmatchedOpening,
@@ -281,6 +290,9 @@ impl fmt::Display for Error {
             Error::TooDeep => Error::TooNested(MAX_NESTING).fmt(f),
             Error::TooNested(max) => write!(f, "the expression puts more than {max} lists inside each other"),
             Error::MissingSlot(slot) => write!(f, "no value was given for slot {slot}"),
+            Error::ColumnLength { slot, expected, actual } => {
+                write!(f, "the column for slot {slot} has {actual} values where {expected} were expected")
+            }
             Error::UnmatchedOpening => f.write_str("Found an unmatched opening parenthesis '('."),
             Error::UnmatchedClosing => f.write_str("Found an unmatched closing parenthesis ')'."),
             Error::UnmatchedQuote => f.write_str("Found an unmatched double quote '\"'"),

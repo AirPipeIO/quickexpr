@@ -69,13 +69,13 @@ struct Visit {
 
 /// Names and a number for each. A few are compared one by one, and more are looked up.
 struct Table<'t> {
-    few: Stack<(&'t str, u32), 8>,
+    few: Vec<(&'t str, u32)>,
     many: Option<HashMap<&'t str, u32>>,
 }
 
 impl<'t> Table<'t> {
     fn new() -> Self {
-        Self { few: Stack::new(("", 0)), many: None }
+        Self { few: Vec::new(), many: None }
     }
 
     /// The number of a name. Of two with one name, that of the first.
@@ -118,14 +118,14 @@ pub(crate) struct Lower<'c> {
     names: HashMap<&'c str, u32>,
     looked: usize,
     /// What the steps so far leave for later ones, in order.
-    items: Stack<Item, 16>,
+    items: Stack<Item, 8>,
     /// The register that belongs to the first of them. The variables have those before it.
     pub first: u32,
     /// The registers that steps write, from number 0.
     pub registers: u32,
-    steps: Stack<Step, 16>,
+    steps: Stack<Step, 8>,
     /// The constants of the steps, and those that wait in `items`.
-    constants: Stack<Cell, 16>,
+    constants: Stack<Cell, 8>,
     texts: Vec<Value<'static>>,
     /// How many of them are loaded before the first step.
     loaded: usize,
@@ -133,7 +133,7 @@ pub(crate) struct Lower<'c> {
     /// The names of the variables, and where each is in `variables`.
     known: Table<'c>,
     variables: Vec<Variable>,
-    states: Stack<State, 8>,
+    states: Vec<State>,
     /// Where in `items` a variable was put that may be assigned to, and the number of the one before of the same
     /// variable, as in [`State::waits`].
     waits: Vec<(u32, u32)>,
@@ -237,7 +237,7 @@ impl<'c> Lower<'c> {
             operands: Vec::new(),
             known: Table::new(),
             variables: Vec::new(),
-            states: Stack::new(State::default()),
+            states: Vec::new(),
             waits: Vec::new(),
             settled: 0,
             certain: Vec::new(),
@@ -760,14 +760,15 @@ impl<'c> Lower<'c> {
     /// Add a step that works on the last one or two items, or do the work now if they are constants.
     #[inline]
     pub(crate) fn work(&mut self, code: Code, function: Builtin, n: usize) -> Result<(), Error> {
-        if let Some(value) = self.fold_scalars(code, n) {
-            (0..n).for_each(|_| drop(self.pop()));
-            self.push_cell(value);
-            return Ok(());
-        }
-        let folds = !matches!(code, Code::Call | Code::Make | Code::CallTwo) || function.folds();
-        if folds && self.are_constants(n) {
-            return self.fold(Step { code, function, to: 0, a: 1, b: 2 }, n);
+        if self.are_constants(n) {
+            if let Some(value) = self.fold_scalars(code, n) {
+                (0..n).for_each(|_| drop(self.pop()));
+                self.push_cell(value);
+                return Ok(());
+            }
+            if !matches!(code, Code::Call | Code::Make | Code::CallTwo) || function.folds() {
+                return self.fold(Step { code, function, to: 0, a: 1, b: 2 }, n);
+            }
         }
         let b = if n == 2 { Some(self.operand()) } else { None };
         let a = self.operand();
@@ -832,12 +833,12 @@ impl<'c> Lower<'c> {
         Ok(())
     }
 
+    #[inline]
     fn are_constants(&self, n: usize) -> bool {
         self.items[self.items.len() - n..].iter().all(|item| matches!(item, Item::Constant(_)))
     }
 
     /// What an operator gives for the last items, if they are constant numbers or booleans.
-    #[inline]
     fn fold_scalars(&self, code: Code, n: usize) -> Option<Cell> {
         let cell = |item: &Item| match item {
             Item::Constant(at) => Some(self.constants[*at as usize]),

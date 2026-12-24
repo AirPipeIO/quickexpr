@@ -108,6 +108,7 @@
 
 mod builtin;
 mod cell;
+mod columns;
 mod compile;
 mod compiler;
 mod convert;
@@ -333,6 +334,26 @@ impl Expr {
     #[inline]
     pub fn eval_floats(&self, slots: &[f64]) -> Result<f64, Error> {
         self.0.run_floats(slots)
+    }
+
+    /// Evaluate for many rows at once: a column of floats for each slot, and a place for the result of each row, which
+    /// is the one that [`eval_floats`](Expr::eval_floats) gives. For some hundred rows and more this takes a fraction
+    /// of the time that evaluating them one by one does.
+    ///
+    /// Each column that the expression reads must be as long as `results`. After an error it is not said which results
+    /// are there.
+    ///
+    /// ```
+    /// use quickexpr::Compiler;
+    ///
+    /// let total = Compiler::new().names(&["price", "qty"]).compile("if(qty >= 10, 0.9, 1.0) * price * qty")?;
+    /// let mut totals = [0.0; 3];
+    /// total.eval_columns(&[&[2.0, 5.0, 1.5], &[4.0, 10.0, 2.0]], &mut totals)?;
+    /// assert_eq!(totals, [8.0, 45.0, 3.0]);
+    /// # Ok::<(), quickexpr::Error>(())
+    /// ```
+    pub fn eval_columns(&self, columns: &[&[f64]], results: &mut [f64]) -> Result<(), Error> {
+        self.0.run_columns(columns, results)
     }
 
     /// Evaluate to a boolean; anything else is an error.

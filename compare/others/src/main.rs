@@ -109,6 +109,20 @@ fn main() {
             let e = make();
             go(&a[3], n, &mut || { black_box(make()); }, &mut |i| e.eval_floats(&black_box(&numbers[i & 1])[..case.names.len()]).unwrap());
         }
+        // A thousand rows at a time: the time of one evaluation is that of so many.
+        "quickexpr-columns" => {
+            if !case.number { return println!("-"); }
+            let text = sq("math::sqrt");
+            let make = || quickexpr::Compiler::new().names(case.names).compile(black_box(&text)).unwrap();
+            let e = make();
+            let columns: Vec<Vec<f64>> = (0..case.names.len()).map(|slot| (0..1000).map(|row| numbers[row & 1][slot]).collect()).collect();
+            let columns: Vec<&[f64]> = columns.iter().map(|column| &column[..]).collect();
+            let mut results = vec![0.0; 1000];
+            go(&a[3], n, &mut || { black_box(make()); }, &mut |i| {
+                e.eval_columns(black_box(&columns), black_box(&mut results)).unwrap();
+                results[i & 1]
+            });
+        }
         "evalexpr" => {
             use evalexpr::*;
             let text = sq("math::sqrt");
