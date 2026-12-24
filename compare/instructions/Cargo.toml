@@ -1,9 +1,14 @@
+# The instructions that quickexpr takes for each expression in the README's tables. Its own workspace, like the others.
 [package]
-name = "instructions"
+name = "quickexpr-instructions"
 version = "0.0.0"
 edition = "2021"
+publish = false
+
 [workspace]
+
 [dependencies]
 quickexpr = { path = "../..", features = ["regex"] }
+
 [profile.release]
 debug = 1

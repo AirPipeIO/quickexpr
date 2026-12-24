@@ -1,6 +1,23 @@
 #!/usr/bin/env bash
-# instructions for one compile and one evaluation of each case: ir.sh <binary>
-bin=$1; ir() { valgrind --tool=callgrind --callgrind-out-file=/dev/null $bin $1 $2 $3 2>&1 | sed -n 's/.*Collected : //p'; }
-printf "%-10s %10s %10s\n" case compile eval
-for c in $($bin); do for w in compile eval; do n=1000; case $c in small300|chain|deep) n=20;; match|replace) [ $w = compile ] && n=20;; esac
- a=$(ir $c $w 100); b=$(ir $c $w $((100+n))); r[${#r[@]}]=$(((b-a)/n)); done; printf "%-10s %10s %10s\n" $c ${r[0]} ${r[1]}; r=(); done
+# The instructions for compiling and for evaluating each expression once, counted by valgrind. They are the same at
+# every run on one machine, whatever else it is doing, so they show a change that times would hide.
+#
+#   cargo build --release && ./run.sh target/release/quickexpr-instructions [case...]
+set -euo pipefail
+program=$1; shift
+cases=${*:-$("$program")}
+
+count() {
+  valgrind --tool=callgrind --callgrind-out-file=/dev/null "$program" "$1" "$2" "$3" 2>&1 | sed -n 's/.*Collected : //p'
+}
+
+printf '%-10s%12s%12s\n' "" compile evaluate
+for case in $cases; do
+  row=()
+  for what in compile eval; do
+    times=1000
+    case $case:$what in small300:* | chain:* | deep:* | match:compile | replace:compile) times=20 ;; esac
+    row+=($((($(count "$case" "$what" $((100 + times))) - $(count "$case" "$what" 100)) / times)))
+  done
+  printf '%-10s%12s%12s\n' "$case" "${row[@]}"
+done
