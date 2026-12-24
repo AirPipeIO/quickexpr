@@ -90,7 +90,7 @@ impl Program {
                 return Ok(value);
             }
         }
-        self.go_on(slots, stop, registers, &mut Nobody)
+        self.go_on(slots, Some(stop), registers, &mut Nobody)
     }
 
     /// Evaluate to a boolean.
@@ -128,22 +128,23 @@ impl Program {
                 View { tags: &mut tags, bits: &mut bits }
             }
         };
-        self.start(slots, &mut registers);
         self.start_constants(&mut registers);
-        let stop = self.steps(0, slots, None, &mut registers);
-        self.go_on(slots, stop, registers, host)
+        self.start(slots, &mut registers);
+        self.go_on(slots, None, registers, host)
     }
 
     /// Do the steps that make strings and lists or that ask the host, and between them the others as before.
+    /// `stop` says how far the evaluation came without this, if it did.
     #[inline(never)]
     fn go_on<'a>(
         &'a self,
         slots: &'a [Value<'a>],
-        mut stop: Result<Cell, usize>,
+        stop: Option<Result<Cell, usize>>,
         mut registers: View<'_>,
         host: &mut dyn Host<'a>,
     ) -> Result<Value<'a>, Error> {
         let mut frame = Frame::new(self, slots, host);
+        let mut stop = stop.unwrap_or_else(|| self.steps(0, slots, Some(&frame.kept), &mut registers));
         loop {
             match stop {
                 Ok(end) => return frame.take(end).map_err(|error| self.locate(self.steps.len(), error)),
@@ -379,6 +380,7 @@ pub(crate) fn easy(program: &Program, step: Step, a: Cell, b: Cell, values: Valu
             let old = registers.get(step.to);
             match step.code {
                 Code::Load if old.tag != Tag::Unset => old,
+                Code::Assign if values.kept.is_some_and(|kept| kept.through) => return Ok(None),
                 // A variable keeps its type.
                 Code::Assign if a.tag != Tag::Kept && (old.tag == Tag::Unset || program.setup.untyped || old.tag == a.tag && a.scalar().is_some()) => a,
                 _ => return Ok(None),

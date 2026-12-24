@@ -16,14 +16,16 @@ pub(crate) fn spare<'a>() -> Spare<'a> {
 /// that it is there. Most have one at a time, which takes no memory of its own.
 #[derive(Debug)]
 pub(crate) struct Kept<'a> {
+    /// Whether each assignment has to reach the caller of the evaluation: see [`Host::keeps`](crate::frame::Host::keeps).
+    pub through: bool,
     at: u32,
     one: Value<'a>,
     more: Vec<Value<'a>>,
 }
 
 impl<'a> Kept<'a> {
-    pub(crate) fn new() -> Self {
-        Self { at: 0, one: Value::Empty, more: Vec::new() }
+    pub(crate) fn new(through: bool) -> Self {
+        Self { through, at: 0, one: Value::Empty, more: Vec::new() }
     }
 
     #[inline]
