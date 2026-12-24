@@ -167,3 +167,35 @@ fn threads_share_an_expression() {
         .collect();
     assert!(threads.into_iter().all(|t| t.join().unwrap()));
 }
+
+/// A long list that the expression writes is searched in another way than one that comes from a slot.
+#[test]
+fn long_lists() {
+    let mut texts: Vec<String> = (0..300).map(|n| format!("\"word {}\"", n * 3)).collect();
+    texts.extend((0..300).map(|n| (n * 5 - 200).to_string()));
+    texts.extend(["-0.0", "2.5", "1e300 * 1e300", "true", "()", "(1, 2)", "\"\"", "5"].map(String::from));
+    let mut values: Vec<Value> = (0..320).map(|n| Value::from(format!("word {n}"))).collect();
+    values.extend((-10..60).map(Value::Int));
+    values.extend([0.0, 2.5, 5.0, f64::NAN, f64::INFINITY].map(Value::Float));
+    values.extend([true.into(), false.into(), "".into(), Value::Empty, Value::Tuple(vec![1.into(), 2.into()])]);
+    values.push(Value::Tuple(vec![7.into(), "word 9".into()]));
+    values.push(Value::Tuple(vec!["word 9".into(), Value::Empty]));
+    for count in [15, 16, 17, 400, texts.len()] {
+        let written = format!("({})", texts[texts.len() - count..].join(", "));
+        let list = Expr::new(&written).unwrap();
+        let list = list.eval(&[]).unwrap();
+        for compiler in [Compiler::new(), Compiler::new().short_circuit(), Compiler::evalexpr_11().locate_errors()] {
+            let compiler = compiler.names(&["x", "list"]);
+            for call in ["contains(LIST, x)", "contains_any(LIST, x)", "true && !contains(LIST, x)", "a = LIST; contains(a, x)"] {
+                let written = compiler.compile(&call.replace("LIST", &written)).unwrap();
+                let from_slot = compiler.compile(&call.replace("LIST", "list")).unwrap();
+                for value in &values {
+                    let values = [value.clone(), list.clone()];
+                    // As text, because an error can hold a float that is not equal to itself.
+                    let results = [&written, &from_slot].map(|expr| format!("{:?}", expr.eval(&values).map_err(Error::without_position)));
+                    assert_eq!(results[0], results[1], "{call} of {count} with {value:?}");
+                }
+            }
+        }
+    }
+}

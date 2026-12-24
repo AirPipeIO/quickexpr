@@ -119,8 +119,7 @@ impl<'n> Compiler<'n> {
     /// `max` as in [`integer_min_max`](Self::integer_min_max), and hardly any limits. Text of any length compiles,
     /// an evaluation may hold 1 GiB of strings and lists at one time, and 10,000 lists inside each other.
     ///
-    /// evalexpr has no limits of its own: it ends the program when an expression needs more stack or memory than
-    /// there is. For expressions from strangers use [`new`](Self::new), or lower the limits.
+    /// For expressions from strangers use [`new`](Self::new), or lower the limits.
     ///
     /// ```
     /// use quickexpr::{Compiler, Error, Expr, Value};

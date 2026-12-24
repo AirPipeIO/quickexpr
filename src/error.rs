@@ -1,3 +1,4 @@
+use crate::check::Types;
 use crate::value::{Type, Value};
 use crate::MAX_NESTING;
 use std::fmt;
@@ -100,6 +101,13 @@ pub enum Error {
         /// A copy of what was there.
         actual: Box<Value<'static>>,
     },
+    /// A value whose type can never be right, from [`check`](crate::Compiler::check).
+    WrongType {
+        /// What was wanted.
+        expected: Expected,
+        /// What it can be.
+        actual: Types,
+    },
     /// A string added to a number.
     MixedTypes(Type, Type),
     /// Integer overflow, or division by zero. The operator is one of `+-*/%`.
@@ -172,6 +180,8 @@ pub enum Expected {
         /// The most it may have.
         max: u8,
     },
+    /// Any of these.
+    OneOf(Types),
 }
 
 /// A result has to say whether it is a value or an error in a place of its own. An error that fits
@@ -212,6 +222,65 @@ impl Error {
             Error::At { error, .. } => *error,
             error => error,
         }
+    }
+
+    /// The error with the line of the expression that it is about, and that part of the line underlined. An error
+    /// without a [position](Self::position) is shown alone.
+    ///
+    /// ```
+    /// use quickexpr::Compiler;
+    ///
+    /// let text = "price * (100 - discount) / 100";
+    /// let error = Compiler::new().names(&["price"]).strict().locate_errors().compile(text).unwrap_err();
+    /// assert_eq!(error.show(text).to_string(), "\
+    /// Variable identifier is not bound to anything by context: \"discount\".
+    ///   |
+    /// 1 | price * (100 - discount) / 100
+    ///   |                ^^^^^^^^");
+    /// ```
+    pub fn show<'e>(&'e self, text: &'e str) -> impl fmt::Display + 'e {
+        Shown { error: self, text }
+    }
+}
+
+/// See [`Error::show`].
+struct Shown<'e> {
+    error: &'e Error,
+    text: &'e str,
+}
+
+/// Of a line that is longer than this only what is around the error is shown.
+const LINE: usize = 120;
+
+impl fmt::Display for Shown<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let place = match self.error {
+            Error::At { error, position } => {
+                write!(f, "{error}")?;
+                // For another text than the error's there may be no such place.
+                self.text.get(..position.start).zip(self.text.get(position.clone())).zip(self.text.get(position.end..))
+            }
+            error => return error.fmt(f),
+        };
+        let Some(((before, part), after)) = place else { return Ok(()) };
+        let number = 1 + before.matches('\n').count();
+        let before = before.rsplit('\n').next().unwrap_or_default();
+        // A part of more than one line is underlined to the end of its first.
+        let after = if part.contains('\n') { "" } else { after.split('\n').next().unwrap_or_default() };
+        let part = part.split('\n').next().unwrap_or_default().trim_end_matches('\r');
+        let length = before.chars().count();
+        let skipped = if length > LINE / 2 { length - LINE / 2 } else { 0 };
+        let before: String = before.chars().skip(skipped).collect();
+        let start = if skipped > 0 { "..." } else { "" };
+        let part: String = part.chars().take(LINE).collect();
+        let rest = LINE.saturating_sub(before.chars().count() + part.chars().count());
+        let end = if after.chars().count() > rest { "..." } else { "" };
+        let after: String = after.trim_end_matches('\r').chars().take(rest).collect();
+        let margin = " ".repeat(number.to_string().len());
+        // Tabs are as wide below the line as in it.
+        let indent: String = before.chars().map(|c| if c == '\t' { c } else { ' ' }).collect();
+        let line = "^".repeat(part.chars().count().max(1));
+        write!(f, "\n{margin} |\n{number} | {start}{before}{part}{after}{end}\n{margin} | {}{indent}{line}", " ".repeat(start.len()))
     }
 }
 
@@ -270,6 +339,7 @@ impl fmt::Display for Expected {
             Expected::Scalar => "one of [String, Int, Float, Boolean]",
             Expected::TupleOf { min, max } if min == max => return write!(f, "a Value::Tuple of length {min}"),
             Expected::TupleOf { min, max } => return write!(f, "a Value::Tuple of length {min} to {max}"),
+            Expected::OneOf(types) => return write!(f, "{types}"),
         })
     }
 }
@@ -325,6 +395,7 @@ impl fmt::Display for Error {
                 write!(f, "Function identifier is not bound to anything by context: {name:?}.")
             }
             Error::Expected { expected, actual } => write!(f, "Expected {expected}, but got {actual:?}."),
+            Error::WrongType { expected, actual } => write!(f, "Expected {expected}, but the type is {actual}."),
             Error::MixedTypes(left, right) => {
                 write!(f, "The operator Add was called with a wrong combination of types: [{left:?}, {right:?}]")
             }

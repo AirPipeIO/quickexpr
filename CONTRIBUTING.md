@@ -8,9 +8,9 @@ cargo test --all-features
 cd compare && cargo test --release --features regex
 ```
 
-- **The language stays as it is.** Without settings an expression gives what evalexpr 11.3.1 gives, down
-  to the text of an error. `compare/` checks that, and the README lists the exceptions. A change to a
-  result is a new setting that is off by default, and needs an issue first.
+- **The language stays as it is.** With `Compiler::evalexpr_11()` an expression gives what evalexpr 11.3.1 gives,
+  down to the text of an error. `compare/` checks that. A change to a result is a new setting that is off by default,
+  and needs an issue first.
 - **A setting that is off costs nothing.** What it needs goes into the steps when an expression is
   compiled.
 - **Nothing from evalexpr 12 or later.** Those versions are AGPL-3.0. Do not take code, tests or
@@ -19,6 +19,8 @@ cd compare && cargo test --release --features regex
   feature.
 - **Speed is part of the crate.** For a change to `src/`, run `cargo bench` in `compare/` before and
   after, on an idle machine, and put both tables in the pull request.
+- **The API is this crate's own.** What evalexpr's can do has to be possible, and MIGRATING.md shows how, but nothing
+  here copies its shape.
 - **An example in LANGUAGE.md is a test.** `tests/docs.rs` evaluates each one, and fails when a function
   is missing from the page.
 

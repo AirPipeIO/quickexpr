@@ -181,3 +181,11 @@ fn a_collection_like_others() {
     assert_eq!(variables.remove("c"), Some("text".into()));
     assert_eq!(variables.into_iter().next(), Some(("a".to_string(), Value::Int(1))));
 }
+
+/// A source can read names that are numbers written in a way of its own.
+#[test]
+fn names_that_are_numbers() {
+    let hex = |name: &str| i64::from_str_radix(name.strip_prefix('$')?, 16).ok();
+    assert_eq!(quickexpr::eval_with("$fd + $0a", &hex), Ok(Value::Int(263)));
+    assert_eq!(quickexpr::eval_with("$fx", &hex), Err(Error::UnknownVariable("$fx".into())));
+}

@@ -142,6 +142,23 @@ impl<'a> Value<'a> {
         }
     }
 
+    /// The value as text, as `str::from` gives it: a string is itself, and has no quotes as it has when it is
+    /// displayed.
+    ///
+    /// ```
+    /// use quickexpr::Value;
+    ///
+    /// let name = Value::from("Ada");
+    /// assert_eq!((name.to_text(), name.to_string()), ("Ada".into(), "\"Ada\"".into()));
+    /// assert_eq!(Value::Float(0.5).to_text(), "0.5");
+    /// ```
+    pub fn to_text(&self) -> Cow<'_, str> {
+        match self {
+            Value::String(text) => Cow::Borrowed(text),
+            other => Cow::Owned(other.to_string()),
+        }
+    }
+
     /// The same value, holding copies of any text it borrowed.
     pub fn into_owned(self) -> Value<'static> {
         // As many lists inside each other as recursion is certain to have the stack for.

@@ -1,6 +1,6 @@
 [package]
 name = "quickexpr"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.80"
 description = "Fast, safe expression evaluator for Rust: compile once, evaluate many times."
@@ -11,7 +11,7 @@ keywords = ["expression", "evaluator", "evaluate", "rules", "formula"]
 categories = ["parser-implementations", "mathematics", "template-engine"]
 license = "Apache-2.0"
 # The harness against evalexpr is its own workspace, so its dependencies never reach this crate.
-exclude = ["compare", ".github", ".gitattributes", ".gitignore", "deny.toml", "rustfmt.toml"]
+exclude = ["compare", "fuzz", ".github", ".gitattributes", ".gitignore", "deny.toml", "rustfmt.toml"]
 
 [features]
 # `str::regex_matches` and `str::regex_replace`.

@@ -6,12 +6,14 @@
 //! and the constants. The last two are filled before the first step.
 
 use crate::builtin::Builtin;
-use crate::cell::{Cell, Few, Registers};
+use crate::cell::{Cell, Few, Registers, Tag};
 use crate::compiler::Compiler;
 use crate::error::{Error, Span};
 use crate::floats::Floats;
 use crate::function::Function;
 use crate::identifier::{identifiers, Identifier};
+use crate::members::Members;
+use crate::syntax::Syntax;
 use crate::token::{Binary, Source};
 use crate::value::Value;
 use crate::MAX_NESTING;
@@ -198,6 +200,8 @@ pub(crate) struct Extra {
     pub failures: Vec<Error>,
     /// Where each step is in the text and then the end, if errors are to say it.
     pub spans: Vec<Span>,
+    /// How to find the members of the long lists in [`Program::texts`], for those that are searched, by their numbers there.
+    pub members: Vec<(usize, Members)>,
     /// The regular expressions that are part of the expression.
     #[cfg(feature = "regex")]
     pub patterns: Vec<regex::Regex>,
@@ -209,8 +213,9 @@ impl Extra {
         if !self.patterns.is_empty() {
             return false;
         }
-        let Self { functions, late, named, fixed, failures, spans, .. } = self;
-        fixed.is_empty() && functions.is_empty() && late.is_empty() && named.is_empty() && failures.is_empty() && spans.is_empty()
+        let Self { functions, late, named, fixed, failures, spans, members, .. } = self;
+        let names = late.is_empty() && named.is_empty() && fixed.is_empty();
+        names && functions.is_empty() && failures.is_empty() && spans.is_empty() && members.is_empty()
     }
 }
 
@@ -330,7 +335,8 @@ impl Program {
         self.inputs.iter().map(|input| input.slot).chain(later).map(|slot| slot as usize)
     }
 
-    pub(crate) fn identifiers(&self) -> Vec<Identifier> {
+    /// A compiler that reads the text as the one that compiled it, and the text.
+    fn again(&self) -> (Compiler<'static>, Source<'_>) {
         let compiler = Compiler {
             max_operators: usize::MAX,
             max_code_len: usize::MAX,
@@ -338,8 +344,31 @@ impl Program {
             rust_numbers: self.rust_numbers,
             ..Compiler::new()
         };
+        (compiler, Source { text: &self.text, slots: &self.slots })
+    }
+
+    pub(crate) fn identifiers(&self) -> Vec<Identifier> {
+        let (compiler, source) = self.again();
         // The text was compiled, so there is no mistake in it.
-        identifiers(&compiler, Source { text: &self.text, slots: &self.slots }).unwrap_or_default()
+        identifiers(&compiler, source).unwrap_or_default()
+    }
+
+    pub(crate) fn syntax(&self) -> Syntax {
+        let (compiler, source) = self.again();
+        Syntax::new(&compiler.locate_errors(), source)
+    }
+
+    /// The list that a cell stands for and how to find its members, if it is a long one that the expression writes.
+    pub(crate) fn members(&self, list: Cell) -> Option<(&[Value<'static>], &Members)> {
+        if list.tag != Tag::Constant {
+            return None;
+        }
+        let all = &self.extra.as_deref()?.members;
+        let (at, members) = &all[all.binary_search_by_key(&(list.bits as usize), |(at, _)| *at).ok()?];
+        match &self.texts[*at] {
+            Value::Tuple(list) => Some((list, members)),
+            _ => None,
+        }
     }
 
     /// Whether a register is that of a variable.

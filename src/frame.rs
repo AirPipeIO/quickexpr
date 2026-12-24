@@ -621,7 +621,7 @@ impl<'a, 'h> Frame<'a, 'h> {
             }
             Kind::ContainsAny => {
                 let [list, values] = v.as_array()?;
-                contains_any(list, values)?.into()
+                contains_any(list, values, None)?.into()
             }
             Kind::Len | Kind::LenOfCharacters => match v {
                 Value::String(s) if matches!(function, Kind::LenOfCharacters) => Value::Int(s.chars().count() as i64),

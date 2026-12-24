@@ -806,3 +806,31 @@ fn short_names() {
     let functions = [Function::new("sqrt", |_| Ok(Value::Int(0)))];
     assert_eq!(answer(short.functions(&functions), "sqrt(16)", &[]), "Int(0)");
 }
+
+#[test]
+fn errors_show_their_place() {
+    let compiler = Compiler::new().locate_errors().names(&["a"]);
+    let shown = |text: &str| {
+        let error = compiler.strict().compile(text).unwrap_err();
+        let shown = error.show(text).to_string();
+        let (first, rest) = shown.split_once('\n').unwrap();
+        assert_eq!(first, error.clone().without_position().to_string());
+        rest.to_string()
+    };
+    assert_eq!(shown("1 + b"), "  |\n1 | 1 + b\n  |     ^");
+    assert_eq!(shown("a = 1;\r\n\t\"é\" + (b)\r\n; 3"), "  |\n2 | \t\"é\" + (b)\n  | \t       ^");
+    assert_eq!(shown("a * (1 +\n 2"), "  |\n1 | a * (1 +\n  |     ^");
+    assert_eq!(shown("a + (true\n+ 1)"), "  |\n1 | a + (true\n  |      ^^^^");
+    let text = format!("{}b{}", "\n".repeat(120), " + 1".repeat(100));
+    let shown = shown(&text);
+    assert!(shown.starts_with("    |\n121 | b + 1 + 1") && shown.ends_with(" + ...\n    | ^"), "{shown}");
+    let text = format!("{}b", "1 + ".repeat(100));
+    let error = compiler.strict().compile(&text).unwrap_err();
+    let line = error.show(&text).to_string();
+    let lines: Vec<_> = line.lines().skip(2).map(|line| line.chars().count()).collect();
+    assert_eq!(lines[0], lines[1], "{line}");
+    assert!(line.contains("| ...") && line.ends_with('^') && lines[0] < 80, "{line}");
+    // With another text, or without a place, there is nothing to show.
+    assert_eq!(error.show("1").to_string(), error.clone().without_position().to_string());
+    assert_eq!(Error::ReadOnly.show("1").to_string(), Error::ReadOnly.to_string());
+}

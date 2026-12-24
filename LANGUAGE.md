@@ -3,6 +3,9 @@
 Every example in the tables is evaluated by `tests/docs.rs`, so what is written here is what the
 crate does. A result with a decimal point is a float.
 
+This is the language without [settings](#settings). The program that evaluates an expression can add names,
+constants and functions of its own, leave functions out, and switch on the settings at the end of this page.
+
 ## Values
 
 | Type | Written | |
@@ -91,8 +94,8 @@ Both sides are always evaluated, so an error on either side is an error of the w
 ### Assignment and sequences
 
 A name can be assigned and then read. It keeps the type it was first given, unless the setting
-[`untyped_variables`](#untyped_variables) is on. Assignments are gone when
-the evaluation ends. `Compiler::read_only` refuses them.
+[`untyped_variables`](#untyped_variables) is on. Assignments are gone when the evaluation ends, unless the
+program keeps them: `Expr::eval_mut` does. `Compiler::read_only` refuses them.
 
 | Expression | Result |
 |---|---|
@@ -165,7 +168,7 @@ digit, and `$$` is a dollar.
 
 A pattern written in the expression is compiled with it, once. A pattern that comes from a value is
 compiled at each evaluation, which takes far longer than using it. Matching takes time in proportion to
-the length of the pattern times that of the text. A pattern can be 4096 bytes long.
+the length of the pattern times that of the text. A pattern may take 10 MiB of memory once it is compiled.
 
 ### Rounding
 
@@ -286,6 +289,66 @@ operator. Anywhere else they are a list, of any length. Without this setting the
 bracket is always a list, so a function that takes a list in square brackets needs round ones too:
 `len([1, 2])`.
 
+### `decimal`
+
+`+`, `-`, `*`, `/`, `%`, and `^` with an integer, calculate with floats as with the decimal numbers that are
+written. That is exact for numbers of up to 15 digits, of them up to 22 after the point. A result with more digits
+is rounded.
+
+| Expression | Result |
+|---|---|
+| `0.1 + 0.2` | `0.3` |
+| `0.1 + 0.2 == 0.3` | `true` |
+| `1.005 * 100` | `100.5` |
+| `1.1 ^ 2` | `1.21` |
+| `1.0 / 3` | `0.3333333333333333` |
+| `1 / 4` | `0` |
+
+### `join_values`
+
+`+` joins a string with a value of any other type, written as `str::from` writes it.
+
+| Expression | Result |
+|---|---|
+| `"order " + 7` | `"order 7"` |
+| `0.5 + "%"` | `"0.5%"` |
+| `1 + 2 + " items"` | `"3 items"` |
+| `"ready: " + (1 < 2)` | `"ready: true"` |
+
+### `characters`
+
+`len` and `str::substring` count characters, not bytes.
+
+| Expression | Result |
+|---|---|
+| `len("naïve")` | `5` |
+| `str::substring("naïve", 2, 4)` | `"ïv"` |
+| `str::substring("é", 0, 1)` | `"é"` |
+| `str::substring("é", 0, 2)` | error: `Tried to access a tuple or string at an invalid index` |
+
+### `short_names`
+
+A function whose name starts with `math::` or `str::` can be called without that too.
+
+| Expression | Result |
+|---|---|
+| `sqrt(16)` | `4.0` |
+| `math::sqrt(16)` | `4.0` |
+| `to_uppercase(trim(" Ada "))` | `"ADA"` |
+
+### `rust_numbers`
+
+Numbers as Rust writes them: `_` between digits, and integers in base 2 and 8, as well as 16. Without this
+setting these are names.
+
+| Expression | Result |
+|---|---|
+| `1_000 * 2` | `2000` |
+| `1_000.5` | `1000.5` |
+| `0b1010` | `10` |
+| `0o17` | `15` |
+| `0xff_ff` | `65535` |
+
 ### `untyped_variables`
 
 An assignment can give a variable a value of another type.
@@ -317,3 +380,13 @@ of the expression that fails by itself.
 |---|---|
 | `2 * (1 / 0)` | error: `Error dividing 1 / 0 (at 5..10)` |
 | `2 * (1 + 3` | error: `Found an unmatched opening parenthesis '('. (at 4..5)` |
+
+### `integer_min_max`
+
+The smallest and the largest integer take part in `max` and `min`, as in evalexpr. That only shows with floats
+beyond them, and with a list that is empty.
+
+| Expression | Result |
+|---|---|
+| `max(-1.0e30, -2.0e30)` | `-9223372036854775808` |
+| `min(3, 1.5, 2)` | `1.5` |

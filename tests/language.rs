@@ -3,6 +3,8 @@
 mod common;
 #[path = "evalexpr_11_3_1/cases.rs"]
 mod evalexpr_cases;
+#[path = "evalexpr_11_3_1/interface.rs"]
+mod evalexpr_interface;
 #[path = "language/cases.rs"]
 mod language_cases;
 #[path = "common/run.rs"]
