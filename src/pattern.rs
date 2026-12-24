@@ -18,13 +18,33 @@ pub(crate) struct Room {
     pub max: usize,
 }
 
+/// About the most memory that the regex crate takes to read a pattern, which it does before it looks at any limit.
+/// A class of three characters such as `\pL` takes many kilobytes.
+fn reading(pattern: &str) -> usize {
+    let mut size = pattern.len().saturating_mul(512);
+    let mut bytes = pattern.bytes();
+    while let Some(byte) = bytes.next() {
+        let class = match byte {
+            b'\\' => match bytes.next() {
+                Some(b'p' | b'P') => 110 << 10,
+                Some(b'w' | b'W') => 56 << 10,
+                Some(b'd' | b'D' | b's' | b'S') => 16 << 10,
+                _ => 0,
+            },
+            b'.' | b'[' => 5 << 10,
+            _ => 0,
+        };
+        size = size.saturating_add(class);
+    }
+    size
+}
+
 /// Compile a pattern. Also gives the bytes to count for it.
 fn compile(pattern: &str, room: Room) -> Result<(Regex, usize), Error> {
     let invalid = |message: String| Error::InvalidRegex { regex: pattern.into(), message: message.into() };
-    // The crate's limit is on the compiled pattern only. Before that, a class of three characters
-    // such as `\w` takes kilobytes, so a long pattern would take gigabytes.
-    if pattern.len() > MAX_CODE_LEN {
-        return Err(invalid(format!("the pattern is longer than {MAX_CODE_LEN} bytes")));
+    // A short one never takes much.
+    if pattern.len() > MAX_CODE_LEN && reading(pattern) > room.left {
+        return Err(Error::TooLarge(room.max));
     }
     let mut result = Err(Error::TooLarge(room.max));
     for size in SIZES.into_iter().take_while(|size| *size <= room.left) {

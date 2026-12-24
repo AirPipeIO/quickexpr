@@ -101,6 +101,8 @@ struct State {
     certain: bool,
     /// Its slot is among those that are read.
     read: bool,
+    /// The number, from one, of the last in [`Lower::waits`] that is of this variable.
+    waits: u32,
 }
 
 struct Lower<'c> {
@@ -127,6 +129,11 @@ struct Lower<'c> {
     known: Table<'c>,
     variables: Vec<Variable>,
     states: Stack<State, 8>,
+    /// Where in `items` a variable was put that may be assigned to, and the number of the one before of the same
+    /// variable, as in [`State::waits`].
+    waits: Vec<(u32, u32)>,
+    /// How many of the first items are no variables that may be assigned to.
+    settled: usize,
     /// The variables that are certain to have a value by now, in the order they became it.
     certain: Vec<u32>,
     /// The slots that are loaded before the first step, and how many of them are for no variable.
@@ -178,6 +185,8 @@ pub(crate) fn compile(compiler: &Compiler<'_>, parts: &[Part<'_>]) -> Result<Pro
         known: Table::new(),
         variables: Vec::new(),
         states: Stack::new(State::default()),
+        waits: Vec::new(),
+        settled: 0,
         certain: Vec::new(),
         inputs: Stack::new(Input { slot: 0, to: 0 }),
         slots: 0,
@@ -527,11 +536,13 @@ impl<'c> Lower<'c> {
             return variable;
         }
         let slot = self.slot_of(name);
+        // What a caller has for it can be a list of any depth.
+        self.setup.deep |= slot.is_none();
         let variable = self.variables.len() as u32;
         self.known.add(name, variable);
         self.variables.push(Variable { name: name.into(), slot, assigned, reads: 0 });
         let given = slot.is_some() || self.any_assigned || self.compiler.late_names.contains(&name);
-        self.states.push(State { given, certain: slot.is_some(), read: false });
+        self.states.push(State { given, certain: slot.is_some(), read: false, waits: 0 });
         variable
     }
 
@@ -576,13 +587,15 @@ impl<'c> Lower<'c> {
         if self.variables.is_empty() {
             return;
         }
-        for at in 0..self.items.len().saturating_sub(but) {
+        let end = self.items.len().saturating_sub(but);
+        for at in self.settled..end {
             if let Item::Variable(variable) = self.items[at] {
                 if self.variables[variable as usize].assigned {
                     self.keep_one(at, variable);
                 }
             }
         }
+        self.settled = self.settled.max(end);
     }
 
     fn keep_one(&mut self, at: usize, variable: u32) {
@@ -885,6 +898,11 @@ impl<'c> Lower<'c> {
             Kind::Slot(slot) => self.slot(slot),
             Kind::Variable(variable) => {
                 self.load(variable)?;
+                if self.variables[variable as usize].assigned {
+                    self.settled = self.settled.min(self.items.len());
+                    let state = &mut self.states[variable as usize];
+                    self.waits.push((self.items.len() as u32, std::mem::replace(&mut state.waits, self.waits.len() as u32 + 1)));
+                }
                 self.items.push(Item::Variable(variable));
             }
             // Every name that is read has become one of the two above.
@@ -976,10 +994,12 @@ impl<'c> Lower<'c> {
             self.push_cell(Cell::EMPTY);
             return Ok(());
         };
-        for at in 0..self.items.len().saturating_sub(2) {
-            if matches!(self.items[at], Item::Variable(waits) if waits == variable) {
-                self.keep_one(at, variable);
+        let mut waits = std::mem::take(&mut self.states[variable as usize].waits);
+        while let Some((at, before)) = waits.checked_sub(1).map(|waits| self.waits[waits as usize]) {
+            if (at as usize) < self.items.len() - 2 && matches!(self.items[at as usize], Item::Variable(there) if there == variable) {
+                self.keep_one(at as usize, variable);
             }
+            waits = before;
         }
         self.read_slot(variable);
         if operator.is_some() {

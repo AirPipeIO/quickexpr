@@ -398,7 +398,7 @@ impl<'a, 'h> Frame<'a, 'h> {
             values.push(self.take(registers.get(*operand))?);
         }
         let setup = &self.program.setup;
-        if (setup.deep || self.kept.through) && nests(&values, setup.max_nesting) {
+        if setup.deep && nests(&values, setup.max_nesting) {
             return Err(setup.too_deep());
         }
         Ok(Value::Tuple(values))
@@ -685,7 +685,8 @@ impl<'a, 'h> Frame<'a, 'h> {
 
     #[cfg(feature = "regex")]
     fn pattern_room(&self) -> pattern::Room {
-        pattern::Room { left: self.program.setup.max_built.saturating_sub(self.built), max: self.program.setup.max_built }
+        let Setup { max_built, max_held, .. } = self.program.setup;
+        pattern::Room { left: max_built.saturating_sub(self.built).min(max_held), max: max_built.min(max_held) }
     }
 
     /// Match two arguments, or replace with three. The pattern is compiled here unless it is given.

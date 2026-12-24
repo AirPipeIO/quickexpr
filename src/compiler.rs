@@ -96,6 +96,31 @@ impl<'n> Compiler<'n> {
         }
     }
 
+    /// The settings that give the answers of evalexpr 11, also where the defaults differ on purpose: `min` and
+    /// `max` as in [`integer_min_max`](Self::integer_min_max), and hardly any limits. Text of any length compiles,
+    /// an evaluation may hold 1 GiB of strings and lists at one time, and 10,000 lists inside each other.
+    ///
+    /// evalexpr has no limits of its own: it ends the program when an expression needs more stack or memory than
+    /// there is. For expressions from strangers use [`new`](Self::new), or lower the limits.
+    ///
+    /// ```
+    /// use quickexpr::{Compiler, Error, Expr, Value};
+    ///
+    /// let sum = "1 + ".repeat(100_000) + "1";
+    /// assert_eq!(Expr::new(&sum).unwrap_err(), Error::TooManyOperators(1000));
+    /// assert_eq!(Compiler::evalexpr_11().compile(&sum)?.eval(&[])?, Value::Int(100_001));
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub const fn evalexpr_11() -> Self {
+        Self::new()
+            .integer_min_max()
+            .max_operators(usize::MAX)
+            .max_code_len(usize::MAX)
+            .max_built_bytes(usize::MAX)
+            .max_held_bytes(1 << 30)
+            .max_nesting(10_000)
+    }
+
     /// Names the expression may read: the first is slot 0, and so on. A name can have dots in it.
     ///
     /// A name in the expression that is neither here nor assigned before it is read is an
@@ -299,8 +324,8 @@ impl<'n> Compiler<'n> {
 
     /// The most brackets and operator characters an expression may hold, in place of [`MAX_OPERATORS`].
     ///
-    /// The stack stays bounded whatever this is. Compiling can take time in proportion to its square, so
-    /// raise it for expressions that you or your program write.
+    /// Compiling takes time and memory in proportion to the length of the expression, and no more stack for a
+    /// long one, whatever this is.
     ///
     /// ```
     /// use quickexpr::{Compiler, Error, Expr, Value};

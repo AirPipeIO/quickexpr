@@ -1,12 +1,13 @@
 //! quickexpr against evalexpr 11.3.1 over generated expressions: the same value, or the same error
-//! word for word. Then values in slots against the same values written into the text.
+//! word for word, and the same variables afterwards. Then values in slots against the same values written into
+//! the text.
 //!
-//! Two differences are allowed, and counted: evalexpr panics where a substring cuts a character,
-//! and past the size limits only quickexpr is asked, as evalexpr has none and may overflow. A third is
-//! taken out: evalexpr is given a `min` and a `max` that do not have its mistake with large floats.
+//! `Compiler::evalexpr_11` may differ in one thing, which is counted: evalexpr panics where a substring cuts a
+//! character. The default settings have limits as well, and other answers of `min` and `max`: for them evalexpr is
+//! given functions that look only at what is in the list.
 
-use evalexpr::{ContextWithMutableFunctions, ContextWithMutableVariables, HashMapContext};
-use quickexpr::{Compiler, Part, Value};
+use evalexpr::{ContextWithMutableFunctions, ContextWithMutableVariables, HashMapContext, IterateVariablesContext};
+use quickexpr::{Compiler, Part, Source, Store, Value, Variables};
 use quickexpr_compare::Rng;
 use std::borrow::Cow;
 
@@ -61,33 +62,74 @@ fn extreme(smallest: bool) -> evalexpr::Function {
     })
 }
 
-/// evalexpr's answers: assigning allowed, then read only.
-fn evalexpr_view(text: &str, names: Names) -> [String; 2] {
-    let context = || {
-        let mut c = HashMapContext::new();
-        for (n, v) in names {
-            c.set_value(n.to_string(), theirs(v)).unwrap();
+fn context(names: Names, text: &str, own_extremes: bool) -> HashMapContext {
+    let mut c = HashMapContext::new();
+    for (n, v) in names {
+        c.set_value(n.to_string(), theirs(v)).unwrap();
+    }
+    for name in ["min", "max"] {
+        if own_extremes && text.contains(name) {
+            c.set_function(name.into(), extreme(name == "min")).unwrap();
         }
-        for name in ["min", "max"] {
-            if text.contains(name) {
-                c.set_function(name.into(), extreme(name == "min")).unwrap();
-            }
-        }
-        c
-    };
-    let run = |f: &dyn Fn() -> String| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| "panic".into());
-    [run(&|| shown(evalexpr::eval_with_context_mut(text, &mut context()))), run(&|| shown(evalexpr::eval_with_context(text, &context())))]
+    }
+    c
 }
 
-fn quickexpr_view(parts: &[Part], names: Names, more: &[Value<'static>]) -> [String; 2] {
+fn caught(f: impl FnOnce() -> String) -> String {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| "panic".into())
+}
+
+/// evalexpr's answers: assigning allowed, then read only. After the first come the variables.
+fn evalexpr_view(text: &str, names: Names, own_extremes: bool) -> ([String; 2], String) {
+    let mut first = context(names, text, own_extremes);
+    let changed = caught(|| shown(evalexpr::eval_with_context_mut(text, &mut first)));
+    let mut variables: Vec<_> = first.iter_variables().map(|(name, value)| format!("{name:?}: {value:?}")).collect();
+    variables.sort();
+    let second = context(names, text, own_extremes);
+    ([changed, caught(|| shown(evalexpr::eval_with_context(text, &second)))], variables.join(", "))
+}
+
+fn quickexpr_view(compiler: Compiler, parts: &[Part], names: Names, more: &[Value<'static>]) -> [String; 2] {
     let by_name: Vec<&str> = names.iter().map(|n| n.0).collect();
     let slots: Vec<Value> = names.iter().map(|n| n.1.clone()).chain(more.iter().cloned()).collect();
     let run = |c: Compiler| match c.compile_parts(parts) {
         Ok(e) => shown(e.eval(&slots)),
         Err(e) => format!("error {e}"),
     };
-    let c = Compiler::new().names(&by_name);
+    let c = compiler.names(&by_name);
     [run(c), run(c.read_only())]
+}
+
+/// A store that is told of each assignment when it is made.
+struct Told(Variables);
+
+impl Source for Told {
+    fn get(&self, name: &str) -> Result<Option<Value<'_>>, quickexpr::Error> {
+        Source::get(&self.0, name)
+    }
+}
+impl Store for Told {
+    fn set(&mut self, name: &str, value: Value<'static>) -> Result<(), quickexpr::Error> {
+        self.0.set(name, value)
+    }
+}
+
+/// The same with variables by name, and what they are afterwards: in a store that is given them at the end, and in one
+/// that is told of each.
+fn by_name_views(text: &str, names: Names) -> [([String; 2], String); 2] {
+    let compiler = Compiler::evalexpr_11();
+    let variables: Variables = names.iter().cloned().collect();
+    let read = |variables: &Variables| match compiler.read_only().compile(text) {
+        Ok(e) => shown(e.eval_with(variables)),
+        Err(e) => format!("error {e}"),
+    };
+    let list = |variables: &Variables| variables.iter().map(|(name, value)| format!("{name:?}: {value:?}")).collect::<Vec<_>>().join(", ");
+    let (mut plain, mut told) = (variables.clone(), Told(variables.clone()));
+    let [first, second] = match compiler.compile(text) {
+        Ok(e) => [shown(e.eval_mut(&mut plain)), shown(e.eval_mut(&mut told))],
+        Err(e) => [format!("error {e}"), format!("error {e}")],
+    };
+    [([first, read(&variables)], list(&plain)), ([second, read(&variables)], list(&told.0))]
 }
 
 /// Whether `expr` is past a limit, counted here on its own, apart from the crate's own count.
@@ -161,17 +203,27 @@ struct Tally {
 impl Tally {
     fn text(&mut self, expr: &str, names: Names) {
         self.n += 1;
-        let ours = quickexpr_view(&[Part::Text(expr)], names, &[]);
-        let refused = ours[0] == TOO_DEEP || ours[0] == TOO_LONG;
+        let (theirs, variables) = evalexpr_view(expr, names, false);
+        self.compare(expr, theirs.clone(), quickexpr_view(Compiler::evalexpr_11(), &[Part::Text(expr)], names, &[]), false);
+        for (ours, now) in by_name_views(expr, names) {
+            self.compare(expr, theirs.clone(), ours, false);
+            if now != variables {
+                self.wrong(format!("{expr:?} with {names:?}: variables\n    evalexpr {variables}\n    quickexpr {now}"));
+            }
+        }
+        // The default settings.
+        let ours = quickexpr_view(Compiler::new(), &[Part::Text(expr)], names, &[]);
+        let theirs = if expr.contains("min") || expr.contains("max") { evalexpr_view(expr, names, true).0 } else { theirs };
         if past_the_limits(expr) {
-            if refused || (read_error(&ours[0]) && evalexpr_view(expr, names) == ours) {
+            let refused = ours[0] == TOO_DEEP || ours[0] == TOO_LONG;
+            if refused || (read_error(&ours[0]) && theirs == ours) {
                 self.refused += 1;
             } else {
                 self.wrong(format!("{expr:?}: past the limits, got {ours:?}"));
             }
             return;
         }
-        self.compare(expr, evalexpr_view(expr, names), ours, false);
+        self.compare(expr, theirs, ours, false);
     }
 
     /// `pasted` holds values written as text, `bracketed` when one of them is in brackets.
@@ -613,7 +665,8 @@ fn slots(seed: u64) {
             }
         }
         t.n += 1;
-        t.compare(&format!("{text:?} names {names:?}"), evalexpr_view(&text, &names), quickexpr_view(&parts, &names, &more), bracketed);
+        let ours = quickexpr_view(Compiler::evalexpr_11(), &parts, &names, &more);
+        t.compare(&format!("{text:?} names {names:?}"), evalexpr_view(&text, &names, false).0, ours, bracketed);
     }
     t.finish(&format!("slots, seed {seed}"));
 }
