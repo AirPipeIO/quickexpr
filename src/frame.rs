@@ -392,14 +392,21 @@ impl<'a, 'h> Frame<'a, 'h> {
     }
 
     fn tuple(&mut self, many: &[u32], registers: &View<'_>) -> Result<Value<'a>, Error> {
+        let list = self.arguments(many, registers)?;
+        let setup = &self.program.setup;
+        match &list {
+            Value::Tuple(values) if setup.deep && nests(values, setup.max_nesting) => Err(setup.too_deep()),
+            _ => Ok(list),
+        }
+    }
+
+    /// The list that a function of the language is given. It is gone when that returns, and no list of the
+    /// expression.
+    fn arguments(&mut self, many: &[u32], registers: &View<'_>) -> Result<Value<'a>, Error> {
         self.charge(many.len().saturating_mul(std::mem::size_of::<Value>()))?;
         let mut values = Vec::with_capacity(many.len());
         for operand in many {
             values.push(self.take(registers.get(*operand))?);
-        }
-        let setup = &self.program.setup;
-        if setup.deep && nests(&values, setup.max_nesting) {
-            return Err(setup.too_deep());
         }
         Ok(Value::Tuple(values))
     }
@@ -542,7 +549,7 @@ impl<'a, 'h> Frame<'a, 'h> {
             (Kind::RegexMatches, [_, _]) | (Kind::RegexReplace, [_, _, _]) => self.regex(None, many, registers),
             // The rest take one value, or not this many: give them the list itself.
             (function, _) => {
-                let argument = self.tuple(many, registers)?;
+                let argument = self.arguments(many, registers)?;
                 self.call(function, argument)
             }
         }

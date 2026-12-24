@@ -45,7 +45,8 @@ impl Compiler<'_> {
         }
     }
 
-    fn operator(&self, operator: Binary) -> Binary {
+    #[inline]
+    pub(crate) fn operator(&self, operator: Binary) -> Binary {
         let operator = match operator {
             Binary::Div if self.float_division => Binary::FloatDiv,
             Binary::And if self.short_circuit => Binary::AndThen,

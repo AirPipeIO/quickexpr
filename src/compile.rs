@@ -7,7 +7,7 @@ use crate::frame::fold;
 use crate::program::{Code, Constants, Extra, Input, Named, Program, Setup, Step, Variable, FEW};
 use crate::settings::unknown;
 use crate::stack::Stack;
-use crate::token::{Binary, Lexer, Piece, Source};
+use crate::token::{Binary, Lexer, Name, Piece, Source, Text};
 use crate::tree::{parse, Kind, Tree, Unary};
 use crate::value::Value;
 use crate::values::{spare, Values};
@@ -105,19 +105,24 @@ struct State {
     waits: u32,
 }
 
-struct Lower<'c> {
-    compiler: &'c Compiler<'c>,
-    lexer: &'c Lexer<'c>,
+pub(crate) struct Lower<'c> {
+    pub compiler: &'c Compiler<'c>,
+    source: Source<'c>,
+    /// The lexer that the names of a tree are in.
+    lexer: Option<&'c Lexer<'c>>,
     setup: Setup,
     extra: Extra,
     /// Whether it also assigns to names that only an evaluation knows.
     any_assigned: bool,
     /// The slots of the compiler's names, made when there are many names and they are looked for often.
-    names: Table<'c>,
+    names: HashMap<&'c str, u32>,
     looked: usize,
     /// What the steps so far leave for later ones, in order.
     items: Stack<Item, 16>,
-    registers: u32,
+    /// The register that belongs to the first of them. The variables have those before it.
+    pub first: u32,
+    /// The registers that steps write, from number 0.
+    pub registers: u32,
     steps: Stack<Step, 16>,
     /// The constants of the steps, and those that wait in `items`.
     constants: Stack<Cell, 16>,
@@ -155,52 +160,34 @@ struct Lower<'c> {
     patterns: crate::pattern::Patterns,
 }
 
+#[inline(always)]
 pub(crate) fn compile(compiler: &Compiler<'_>, parts: &[Part<'_>]) -> Result<Program, Error> {
     let (mut text, mut slots) = (String::new(), Vec::new());
-    let mut lexer = Lexer::new(compiler, Source::new(parts, &mut text, &mut slots)?);
+    let source = Source::new(parts, &mut text, &mut slots)?;
+    // Only the tree knows where in the text each part is, and what an expression assigns to, as those of more than one
+    // part usually do.
+    if !compiler.locate_errors && !source.text.as_bytes().contains(&b';') {
+        if let Some(program) = straight(compiler, source) {
+            return Ok(program);
+        }
+    }
+    by_tree(compiler, source)
+}
+
+/// Compile without a tree, if that is possible.
+#[inline(always)]
+fn straight(compiler: &Compiler<'_>, source: Source<'_>) -> Option<Program> {
+    let mut lower = Lower::new(compiler, source, None);
+    let end = lower.direct(&mut Lexer::new(compiler, source))?;
+    Some(lower.program(end))
+}
+
+#[inline(never)]
+fn by_tree(compiler: &Compiler<'_>, source: Source<'_>) -> Result<Program, Error> {
+    let mut lexer = Lexer::new(compiler, source);
     let (mut tree, root) = parse(compiler, &mut lexer)?;
     compiler.apply(&mut tree, &lexer);
-    let lexer = &lexer;
-    let mut lower = Lower {
-        compiler,
-        lexer,
-        setup: Setup {
-            max_built: compiler.max_built_bytes,
-            max_held: compiler.max_held_bytes,
-            max_nesting: compiler.max_nesting,
-            untyped: compiler.untyped_variables,
-            joins: compiler.join_values,
-            deep: false,
-        },
-        extra: Extra::default(),
-        any_assigned: false,
-        names: Table::new(),
-        looked: 0,
-        items: Stack::new(Item::Register),
-        registers: 0,
-        steps: Stack::new(Step { code: Code::Jump, function: Builtin::If, to: 0, a: 0, b: 0 }),
-        constants: Stack::new(Cell::EMPTY),
-        texts: Vec::new(),
-        loaded: 0,
-        operands: Vec::new(),
-        known: Table::new(),
-        variables: Vec::new(),
-        states: Stack::new(State::default()),
-        waits: Vec::new(),
-        settled: 0,
-        certain: Vec::new(),
-        inputs: Stack::new(Input { slot: 0, to: 0 }),
-        slots: 0,
-        needs: 0,
-        branched: false,
-        branches: Vec::new(),
-        joined: usize::MAX,
-        decided: usize::MAX,
-        at: Span::NONE,
-        lists: 0,
-        #[cfg(feature = "regex")]
-        patterns: Default::default(),
-    };
+    let mut lower = Lower::new(compiler, source, Some(&lexer));
     lower.find_assigned(&tree);
     if compiler.strict {
         lower.check(&tree)?;
@@ -218,32 +205,83 @@ pub(crate) fn compile(compiler: &Compiler<'_>, parts: &[Part<'_>]) -> Result<Pro
     if compiler.locate_errors {
         lower.extra.spans.push(tree.span(root));
     }
-    #[cfg(feature = "regex")]
-    {
-        lower.extra.patterns = std::mem::take(&mut lower.patterns.all);
-    }
     Ok(lower.program(end))
 }
 
 impl<'c> Lower<'c> {
-    fn program(mut self, end: u32) -> Program {
-        // Now the registers of slots and constants have their numbers.
-        let written = self.registers.max(1);
+    #[inline(always)]
+    fn new(compiler: &'c Compiler<'c>, source: Source<'c>, lexer: Option<&'c Lexer<'c>>) -> Self {
+        Lower {
+            compiler,
+            source,
+            lexer,
+            setup: Setup {
+                max_built: compiler.max_built_bytes,
+                max_held: compiler.max_held_bytes,
+                max_nesting: compiler.max_nesting,
+                untyped: compiler.untyped_variables,
+                joins: compiler.join_values,
+                deep: false,
+            },
+            extra: Extra::default(),
+            any_assigned: false,
+            names: HashMap::new(),
+            looked: 0,
+            items: Stack::new(Item::Register),
+            first: 0,
+            registers: 0,
+            steps: Stack::new(Step { code: Code::Jump, function: Builtin::If, to: 0, a: 0, b: 0 }),
+            constants: Stack::new(Cell::EMPTY),
+            texts: Vec::new(),
+            loaded: 0,
+            operands: Vec::new(),
+            known: Table::new(),
+            variables: Vec::new(),
+            states: Stack::new(State::default()),
+            waits: Vec::new(),
+            settled: 0,
+            certain: Vec::new(),
+            inputs: Stack::new(Input { slot: 0, to: 0 }),
+            slots: 0,
+            needs: 0,
+            branched: false,
+            branches: Vec::new(),
+            joined: usize::MAX,
+            decided: usize::MAX,
+            at: Span::NONE,
+            lists: 0,
+            #[cfg(feature = "regex")]
+            patterns: Default::default(),
+        }
+    }
+
+    /// What was compiled, which is taken out of this.
+    #[inline(always)]
+    fn program(&mut self, end: u32) -> Program {
+        // Now all registers have their numbers: first the variables, and what comes after them moves up.
+        let gap = self.first - self.variables.len() as u32;
+        let written = (self.registers - gap).max(1);
         let constant = written + self.slots;
+        let first = self.first;
         let register = |at: u32| match at {
             CONSTANT.. => at - CONSTANT + constant,
             INPUT.. => at - INPUT + written,
+            at if at >= first => at - gap,
             at => at,
         };
         for step in self.steps.iter_mut() {
-            (step.a, step.b) = (register(step.a), register(step.b));
+            (step.to, step.a, step.b) = (register(step.to), register(step.a), register(step.b));
         }
         self.operands.iter_mut().for_each(|operand| *operand = register(*operand));
         self.inputs.iter_mut().for_each(|input| input.to = register(input.to));
         for named in &mut self.extra.named {
             (named.name, named.value) = (register(named.name), register(named.value));
         }
-        let Source { text, slots } = self.lexer.source;
+        #[cfg(feature = "regex")]
+        {
+            self.extra.patterns = std::mem::take(&mut self.patterns.all);
+        }
+        let Source { text, slots } = self.source;
         Program {
             text: text.into(),
             slots: slots.into(),
@@ -253,16 +291,21 @@ impl<'c> Lower<'c> {
             end: register(end),
             inputs: (*self.inputs).into(),
             constants: ready(&self.constants, constant, self.loaded),
-            texts: self.texts.into(),
-            operands: self.operands.into(),
-            variables: self.variables.into(),
+            texts: std::mem::take(&mut self.texts).into(),
+            operands: std::mem::take(&mut self.operands).into(),
+            variables: std::mem::take(&mut self.variables).into(),
             needs: self.needs as usize,
             written: written as usize,
             registers: constant as usize + self.loaded,
             setup: self.setup,
-            extra: if self.extra.is_empty() { None } else { Some(Box::new(self.extra)) },
+            extra: if self.extra.is_empty() { None } else { Some(Box::new(std::mem::take(&mut self.extra))) },
             floats: OnceLock::new(),
         }
+    }
+
+    /// A name in the tree.
+    fn name(&self, name: Name) -> &'c str {
+        self.lexer.map_or("", |lexer| lexer.name(name))
     }
 
     /// The mistakes that a strict compiler refuses.
@@ -271,7 +314,10 @@ impl<'c> Lower<'c> {
             let slot = || self.compiler.names.contains(&name);
             self.known.get(name).is_some() || slot() || self.compiler.late_names.contains(&name)
         };
-        self.compiler.check(tree, self.lexer, known)
+        match self.lexer {
+            Some(lexer) => self.compiler.check(tree, lexer, known),
+            None => Ok(()),
+        }
     }
 
     /// Make the steps of the whole tree.
@@ -502,7 +548,7 @@ impl<'c> Lower<'c> {
             }
             for node in &tree.nodes {
                 if let Kind::Read(name) = node.kind {
-                    self.variable(self.lexer.name(name), true);
+                    self.variable(self.name(name), true);
                 }
             }
             for variable in 0..self.variables.len() as u32 {
@@ -515,7 +561,7 @@ impl<'c> Lower<'c> {
     fn find_read(&mut self, tree: &mut Tree) {
         for node in &mut tree.nodes {
             let Kind::Read(name) = node.kind else { continue };
-            let name = self.lexer.name(name);
+            let name = self.name(name);
             let variable = match self.known.get(name) {
                 Some(variable) => variable,
                 None => match self.slot_of(name) {
@@ -526,14 +572,14 @@ impl<'c> Lower<'c> {
                     None => self.variable(name, false),
                 },
             };
-            self.variables[variable as usize].reads += 1;
             node.kind = Kind::Variable(variable);
         }
-        self.registers = self.variables.len() as u32;
+        self.first = self.variables.len() as u32;
+        self.registers = self.first;
     }
 
     /// The number of the variable of this name, which starts from its slot if it was given one.
-    fn variable(&mut self, name: &'c str, assigned: bool) -> u32 {
+    pub(crate) fn variable(&mut self, name: &'c str, assigned: bool) -> u32 {
         if let Some(variable) = self.known.get(name) {
             return variable;
         }
@@ -601,7 +647,7 @@ impl<'c> Lower<'c> {
     }
 
     fn keep_one(&mut self, at: usize, variable: u32) {
-        let to = self.variables.len() as u32 + at as u32;
+        let to = self.first + at as u32;
         self.step(Code::Copy, to, Some(variable), None);
         self.registers = self.registers.max(to + 1);
         self.items[at] = Item::Register;
@@ -610,31 +656,30 @@ impl<'c> Lower<'c> {
     /// The name that an assignment to this is to, if it is known before the evaluation.
     fn target(&self, target: Kind) -> Option<&'c str> {
         match target {
-            Kind::Write(name) => Some(self.lexer.name(name)),
-            Kind::Text(text) if !text.escaped => self.lexer.source.text.get(text.start as usize..text.end as usize),
+            Kind::Write(name) => Some(self.name(name)),
+            Kind::Text(text) if !text.escaped => self.source.text.get(text.start as usize..text.end as usize),
             _ => None,
         }
     }
 
-    fn slot_of(&mut self, name: &str) -> Option<u32> {
+    #[inline]
+    pub(crate) fn slot_of(&mut self, name: &str) -> Option<u32> {
         // Of two slots with one name, the later one, as setting a variable twice would leave it.
         let names = self.compiler.names;
         if self.looked < 64 || names.len() < 64 {
             self.looked += 1;
             return names.iter().rposition(|n| *n == name).map(|slot| slot as u32);
         }
-        if self.names.few.is_empty() {
-            for (slot, name) in names.iter().enumerate().rev() {
-                self.names.add(name, slot as u32);
-            }
+        if self.names.is_empty() {
+            self.names = names.iter().zip(0..).map(|(name, slot)| (*name, slot)).collect();
         }
-        self.names.get(name)
+        self.names.get(name).copied()
     }
 
     /// The register that belongs to the next item.
     #[inline]
     fn next(&self) -> u32 {
-        (self.variables.len() + self.items.len()) as u32
+        self.first + self.items.len() as u32
     }
 
     /// Leave the result of a step, which is in the register that belongs to it.
@@ -654,7 +699,7 @@ impl<'c> Lower<'c> {
 
     /// The same for a number or a boolean.
     #[inline]
-    fn push_cell(&mut self, cell: Cell) {
+    pub(crate) fn push_cell(&mut self, cell: Cell) {
         self.constants.push(cell);
         self.items.push(Item::Constant(self.constants.len() as u32 - 1));
     }
@@ -682,7 +727,7 @@ impl<'c> Lower<'c> {
 
     /// Take the last item, and give the register that it is in.
     #[inline]
-    fn operand(&mut self) -> u32 {
+    pub(crate) fn operand(&mut self) -> u32 {
         match self.items.pop() {
             Some(Item::Constant(at)) if self.branched && at as usize >= LOADED => {
                 let to = self.next();
@@ -714,7 +759,7 @@ impl<'c> Lower<'c> {
 
     /// Add a step that works on the last one or two items, or do the work now if they are constants.
     #[inline]
-    fn work(&mut self, code: Code, function: Builtin, n: usize) -> Result<(), Error> {
+    pub(crate) fn work(&mut self, code: Code, function: Builtin, n: usize) -> Result<(), Error> {
         if let Some(value) = self.fold_scalars(code, n) {
             (0..n).for_each(|_| drop(self.pop()));
             self.push_cell(value);
@@ -895,38 +940,15 @@ impl<'c> Lower<'c> {
             Kind::Int(int) => self.push_cell(Cell::int(int)),
             Kind::Float(float) => self.push_cell(Cell::float(float)),
             Kind::Boolean(boolean) => self.push_cell(Cell::boolean(boolean)),
-            Kind::Text(text) => self.push_constant(self.lexer.source.unescaped(text).into()),
+            Kind::Text(text) => self.push_text(text),
             // An assignment to more than a name: the name is a string then.
-            Kind::Write(name) => self.push_constant(self.lexer.name(name).to_string().into()),
+            Kind::Write(name) => self.push_constant(self.name(name).to_string().into()),
             Kind::Slot(slot) => self.slot(slot),
-            Kind::Variable(variable) => {
-                self.load(variable)?;
-                if self.variables[variable as usize].assigned {
-                    self.settled = self.settled.min(self.items.len());
-                    let state = &mut self.states[variable as usize];
-                    self.waits.push((self.items.len() as u32, std::mem::replace(&mut state.waits, self.waits.len() as u32 + 1)));
-                }
-                self.items.push(Item::Variable(variable));
-            }
+            Kind::Variable(variable) => self.read_variable(variable)?,
             // Every name that is read has become one of the two above.
             Kind::Read(_) => {}
-            Kind::Template(text, first) => {
-                let source = self.lexer.source;
-                let mut pieces = 0;
-                source.pieces(text, first, |piece| {
-                    pieces += 1;
-                    match piece {
-                        Piece::Text(text) => self.push_constant(source.unescaped(text).into()),
-                        Piece::Slot(slot) => self.slot(slot),
-                    }
-                });
-                self.work_many(Code::Join, Builtin::Text, pieces)?;
-            }
-            Kind::Tuple => {
-                self.lists += 1;
-                self.setup.deep |= self.lists > self.compiler.max_nesting;
-                self.work_many(Code::Tuple, Builtin::If, given as usize)?;
-            }
+            Kind::Template(text, first) => self.template(text, first)?,
+            Kind::Tuple => self.list(given as usize)?,
             Kind::Unary(operator) => {
                 takes(1)?;
                 let code = if operator == Unary::Neg { Code::Neg } else { Code::Not };
@@ -939,24 +961,19 @@ impl<'c> Lower<'c> {
             Kind::Call(name) => {
                 takes(1)?;
                 let list = tree.argument_list(at).map(|list| tree[list].count as usize);
-                match (self.compiler.builtin(self.lexer.name(name)), list) {
-                    (Some(function), Some(arguments)) => self.work_many(Code::CallMany, function, arguments)?,
-                    (Some(function), None) => {
-                        self.work(if function.makes() { Code::Make } else { Code::Call }, function, 1)?;
-                    }
+                match (self.compiler.builtin(self.name(name)), list) {
+                    (Some(function), list) => self.call(function, list.unwrap_or(1), list.is_some())?,
                     (None, list) => {
                         if let Some(arguments) = list {
-                            self.work_many(Code::Tuple, Builtin::If, arguments)?;
+                            self.list(arguments)?;
                         }
-                        self.extra.late.push(self.lexer.name(name).into());
-                        self.call_other(Code::Late, self.extra.late.len());
+                        self.call_late(self.name(name));
                     }
                 }
             }
             Kind::Custom(function) => {
                 takes(1)?;
-                self.extra.functions.push(self.compiler.functions[function as usize].clone());
-                self.call_other(Code::Custom, self.extra.functions.len());
+                self.call_custom(function as usize);
             }
             // Both values are there, or were as good as there.
             Kind::If => self.work_many(Code::CallMany, Builtin::If, 3)?,
@@ -972,6 +989,70 @@ impl<'c> Lower<'c> {
             Kind::Assign(operator) => self.assign(tree, at, operator, takes(2))?,
         }
         Ok(())
+    }
+
+    /// Leave the value of a variable for a step, which has it from its own register.
+    pub(crate) fn read_variable(&mut self, variable: u32) -> Result<(), Error> {
+        self.load(variable)?;
+        self.variables[variable as usize].reads += 1;
+        if self.variables[variable as usize].assigned {
+            self.settled = self.settled.min(self.items.len());
+            let state = &mut self.states[variable as usize];
+            self.waits.push((self.items.len() as u32, std::mem::replace(&mut state.waits, self.waits.len() as u32 + 1)));
+        }
+        self.items.push(Item::Variable(variable));
+        Ok(())
+    }
+
+    /// The number of a variable that there is.
+    #[inline]
+    pub(crate) fn known(&self, name: &str) -> Option<u32> {
+        self.known.get(name)
+    }
+
+    pub(crate) fn push_text(&mut self, text: Text) {
+        self.push_constant(self.source.unescaped(text).into());
+    }
+
+    /// A string with slots in it.
+    pub(crate) fn template(&mut self, text: Text, first: u32) -> Result<(), Error> {
+        let source = self.source;
+        let mut pieces = 0;
+        source.pieces(text, first, |piece| {
+            pieces += 1;
+            match piece {
+                Piece::Text(text) => self.push_text(text),
+                Piece::Slot(slot) => self.slot(slot),
+            }
+        });
+        self.work_many(Code::Join, Builtin::Text, pieces)
+    }
+
+    /// Make a list of the last values.
+    pub(crate) fn list(&mut self, values: usize) -> Result<(), Error> {
+        self.lists += 1;
+        self.setup.deep |= self.lists > self.compiler.max_nesting;
+        self.work_many(Code::Tuple, Builtin::If, values)
+    }
+
+    /// Call a function of the language with one value, or with a list of them that is written there.
+    pub(crate) fn call(&mut self, function: Builtin, values: usize, is_list: bool) -> Result<(), Error> {
+        match is_list {
+            true => self.work_many(Code::CallMany, function, values),
+            false => self.work(if function.makes() { Code::Make } else { Code::Call }, function, 1),
+        }
+    }
+
+    /// Call the caller's function at this place in the compiler's list.
+    pub(crate) fn call_custom(&mut self, function: usize) {
+        self.extra.functions.push(self.compiler.functions[function].clone());
+        self.call_other(Code::Custom, self.extra.functions.len());
+    }
+
+    /// Call a function that is looked up at each evaluation.
+    pub(crate) fn call_late(&mut self, name: &str) {
+        self.extra.late.push(name.into());
+        self.call_other(Code::Late, self.extra.late.len());
     }
 
     /// Call a function that is not the language's: number `count` of its kind, from one.
@@ -1021,7 +1102,7 @@ impl<'c> Lower<'c> {
         Ok(())
     }
 
-    fn slot(&mut self, slot: u32) {
+    pub(crate) fn slot(&mut self, slot: u32) {
         self.needs = self.needs.max(slot + 1);
         // One that is read often is loaded once.
         let known = self.inputs.iter().take(2 * LOADED).find(|input| input.slot == slot && input.to >= INPUT);
@@ -1076,4 +1157,120 @@ fn is_argument(tree: &Tree, path: &[Visit]) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Function;
+
+    /// The same program without a tree as with one. `None` if it needs the tree.
+    fn check(compiler: &Compiler<'_>, parts: &[Part<'_>]) -> Option<Program> {
+        let (mut text, mut slots) = (String::new(), Vec::new());
+        let source = Source::new(parts, &mut text, &mut slots).unwrap();
+        let program = straight(compiler, source)?;
+        match by_tree(compiler, source) {
+            Ok(by_tree) => {
+                let shown = [&program, &by_tree].map(|program| format!("{program:?}"));
+                assert!(shown[0] == shown[1], "{parts:?} with {compiler:?}\n{}\n{}", shown[0], shown[1]);
+            }
+            Err(error) => panic!("{parts:?} compiles without a tree, and with it is {error:?}"),
+        }
+        Some(program)
+    }
+
+    #[test]
+    fn a_tree_is_not_needed_for_most() {
+        let functions = [Function::new("tax", |v| Ok(v.clone().into_owned()))];
+        let compiler = Compiler::new().names(&["a", "b", "order.price"]).functions(&functions);
+        for text in [
+            "a + b * 2", "(a + b) * 2 - -a", "!(a > 1) && b == \"x\" || a <= b", "2 ^ 3 ^ 2", "-a ^ 2", "2 ^ -a", "- - 1", "!!true",
+            "order.price * 1.1", "unknown + a", "min(a, b, 3)", "contains((1, 2, 3), a)", "len(\"abc\") > a", "tax(a)", "tax(1, 2)",
+            "tax((1, 2))", "late(a) + late(a, b)", "if(a > 1, \"x\", b)", "round(a * (b + 1)) / 2", "(1, (2, a), \"x\\\"\")", "((((a))))", "a ^ -b ^ 2", "a ^ -b * 2", "2 * -a ^ b",
+            "str::to_lowercase(a) == \"x\"", "/* a */ a // b", "a // b", "1e-3 + a",
+        ] {
+            assert!(check(&compiler, &[Part::Text(text)]).is_some(), "{text}");
+        }
+        for text in [
+            "", "()", "a = 1", "a = 1 + a", "1; 2", "1, 2", "len a", "len()", "min((1, 2))", "a b", "(a", "a)", "a +", "+ a", "(1,)", "f(a) b", "\"a\" * 2 == a",
+            "a/**/b + 1", "\"\\q\"", "a & b", "1 / 0",
+        ] {
+            assert!(check(&compiler, &[Part::Text(text)]).is_none(), "{text}");
+        }
+        let quick = compiler.short_circuit();
+        for (text, straight) in [("a > 1 && b", false), ("if(a, 1, 2)", false), ("a > 1", true), ("tax(a)", true)] {
+            assert_eq!(check(&quick, &[Part::Text(text)]).is_some(), straight, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_same_as_with_a_tree() {
+        const PIECES: [&str; 61] = [
+            "a", "b", "c", "d.e", "x", "y", "min", "len", "f", "g", "late", "if", "1", "2", "0.5", "1e", "3", "true", "false", "\"s\"", "\"\"",
+            "\"\\\\\"", "(", "(", "(", "(", ")", ")", ")", ")", ")", ",", ",", "+", "-", "-", "*", "/", "%", "^", "^", "==", "!=", "<", ">=", "&&",
+            "||", "!", " ", " ", "min(", "max(", "f(", "late(", "contains((", "str::from(", "/**/", ";", "=", "[", "]",
+        ];
+        const OPERATORS: [&str; 14] = ["+", "-", "*", "/", "%", "^", "==", "!=", "<", ">", "<=", ">=", "&&", "||"];
+        let functions = [Function::new("f", |v| Ok(v.clone().into_owned())), Function::new("len", |_| Ok(Value::Empty))];
+        let plain = Compiler::new().names(&["a", "b", "d.e", "a"]);
+        let compilers = [
+            plain,
+            plain.strict(),
+            plain.strict().late_names(&["x", "y", "late"]),
+            plain.functions(&functions),
+            plain.short_circuit(),
+            plain.decimal().float_division(),
+            plain.square_brackets().join_values(),
+            Compiler::evalexpr_11(),
+            Compiler::new().max_nesting(1).max_operators(12).max_code_len(40),
+            plain.builtins(&["max"]).characters().read_only(),
+        ];
+        let mut random = 88_172_645_463_325_252u64;
+        let mut below = |n: usize| {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            random as usize % n
+        };
+        let mut straight = 0;
+        let times = if cfg!(debug_assertions) { 40_000 } else { 1_000_000 };
+        for turn in 0..times {
+            let mut parts = Vec::new();
+            if turn % 3 == 0 {
+                for _ in 0..1 + below(14) {
+                    parts.push(PIECES[below(PIECES.len())]);
+                }
+            } else {
+                // A value, an operator, and so on, with brackets that mostly match.
+                let mut open = Vec::new();
+                for at in 0..1 + below(9) {
+                    if at > 0 {
+                        parts.push(if below(8) == 0 && !open.is_empty() { "," } else { OPERATORS[below(14)] });
+                    }
+                    while below(4) == 0 {
+                        let bracket = ["(", "-", "!", "min(", "f(", "late(", "len(", "contains((1,2),", "if(true,1,", " - ("][below(10)];
+                        parts.push(bracket);
+                        if bracket.contains('(') {
+                            open.push(());
+                        }
+                    }
+                    parts.push(PIECES[below(22)]);
+                    while !open.is_empty() && below(3) == 0 {
+                        parts.push(")");
+                        open.pop();
+                    }
+                }
+                parts.extend(open.iter().map(|()| ")"));
+            }
+            let mut parts: Vec<_> = parts.into_iter().map(Part::Text).collect();
+            if below(4) == 0 {
+                let at = below(parts.len() + 1);
+                parts.insert(at, Part::Slot(below(6)));
+            }
+            for compiler in &compilers {
+                straight += usize::from(check(compiler, &parts).is_some());
+            }
+        }
+        assert!(straight > times, "only {straight} were compiled without a tree");
+    }
 }

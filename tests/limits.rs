@@ -174,3 +174,16 @@ fn a_large_value_can_be_read() {
     assert_eq!(eval("str::substring(a, 0, 3)"), Ok(Value::from("xxx")));
     assert_eq!(eval("a + \"\""), Err(Error::TooLarge(MAX_BUILT_BYTES)));
 }
+
+/// The arguments of a call are no list inside another, whether the call is worked out when it is compiled or later.
+#[test]
+fn arguments_are_no_list() {
+    let compiler = Compiler::new().names(&["list"]).max_nesting(1);
+    let list = Value::Tuple(vec![1.into(), 2.into()]);
+    for text in ["contains((1, 2), 2)", "contains(list, 2)", "if(true, (1, 2), 3) == list", "missing == 1 || contains((1, 2), 2)"] {
+        let (expr, slots) = (compiler.compile(text).unwrap(), [list.clone()]);
+        let result = expr.eval(&slots);
+        assert_eq!(result, if text.contains("missing") { Err(Error::UnknownVariable("missing".into())) } else { Ok(true.into()) }, "{text}");
+    }
+    assert_eq!(compiler.compile("((list, 1), 1)").unwrap().eval(&[list.clone()]), Err(Error::TooNested(1)));
+}

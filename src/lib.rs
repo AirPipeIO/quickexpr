@@ -112,6 +112,7 @@ mod compile;
 mod compiler;
 mod convert;
 mod decimal;
+mod direct;
 mod error;
 mod floats;
 mod frame;
