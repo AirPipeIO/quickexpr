@@ -107,8 +107,8 @@ pub enum Error {
     /// A substring that is not inside the string, or that cuts a character, or a member that a list does
     /// not have.
     OutOfBounds,
-    /// A pattern that is not a regular expression, that is longer than [`MAX_CODE_LEN`](crate::MAX_CODE_LEN)
-    /// bytes, or that takes more than 10 MiB compiled. Only with the `regex` feature.
+    /// A pattern that is not a regular expression, or that takes more than 10 MiB compiled. Only with the `regex`
+    /// feature.
     InvalidRegex {
         /// The pattern.
         regex: Box<str>,

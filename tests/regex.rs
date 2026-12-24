@@ -139,8 +139,15 @@ fn patterns_are_bounded() {
         [r"\w".repeat(2049), "x".repeat(1 << 20), r"(\w{1000}){1000}".into(), "(".repeat(4096), format!("(?i){}", r"\W".repeat(2046))]
     {
         let e = matches.eval(&[pattern.as_str().into()]).unwrap_err();
-        assert!(matches!(e, Error::InvalidRegex { .. }), "{e:?}");
+        assert!(matches!(e, Error::InvalidRegex { .. } | Error::TooLarge(_)), "{e:?}");
     }
+    // One that is only long is fine.
+    for pattern in ["x".repeat(50_000), "[a-z]".repeat(2_000), r"\s?".repeat(2_000)] {
+        assert!(matches.eval(&[pattern.as_str().into()]).is_ok(), "{}", &pattern[..5]);
+    }
+    let unlimited = Compiler::evalexpr_11().names(&["x"]).compile(r#"str::regex_matches("a", x)"#).unwrap();
+    let e = unlimited.eval(&[r"\w".repeat(2049).into()]).unwrap_err();
+    assert!(e.to_string().contains("Compiled regex exceeds size limit"), "{e}");
     // Hundreds of large patterns in one expression: compiling it and evaluating it both end soon.
     for pattern in [r"\w{100}", r"(\w{1000}){1000}"] {
         let many = format!("str::regex_matches(x, \"{}\"); ", pattern.replace('\\', "\\\\")).repeat(120) + "1";
