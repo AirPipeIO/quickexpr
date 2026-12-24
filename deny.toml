@@ -3,6 +3,8 @@
 
 [graph]
 all-features = true
+# What only the tests need reaches no program.
+exclude-dev = true
 
 [advisories]
 yanked = "deny"

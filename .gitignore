@@ -3,6 +3,12 @@
 /compare/latest/target
 /compare/instructions/target
 /compare/others/target
+/fuzz/target
+/fuzz/corpus
+/fuzz/artifacts
+/fuzz/coverage
 Cargo.lock
 !/compare/Cargo.lock
 !/compare/latest/Cargo.lock
+!/compare/others/Cargo.lock
+!/compare/instructions/Cargo.lock

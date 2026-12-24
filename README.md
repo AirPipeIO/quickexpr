@@ -25,23 +25,25 @@ fn main() -> Result<(), quickexpr::Error> {
 
 ```toml
 [dependencies]
-quickexpr = "0.1"
+quickexpr = "0.2"
 ```
 
 It is for expressions that arrive while a program runs: rules in a settings file, a customer's
 pricing formula, a filter in a request. It is made by [Air Pipe](https://airpipe.io), the unified backend
 for APIs, workflow automation and AI agents.
 
-- **Compiled once.** Evaluating `age >= 18` takes 42 ns, and strings are borrowed, not copied. See
+- **Compiled once.** Evaluating `age >= 18` takes some 50 ns, and strings are borrowed, not copied. See
   [Speed](#speed).
 - **Values stay values.** A slot holds one operand of one type, whatever text is in it.
 - **Safe with expressions from strangers.** Size, stack and memory are bounded, and nothing in the
   language reaches files, the network, the clock or the environment.
 - **A useful language.** Arithmetic, comparison, logic, strings, lists, variables and 49
   functions, and your own in Rust. See [LANGUAGE.md](LANGUAGE.md).
-- **Says where a mistake is**, and can find most of them before anything is evaluated.
-- **Familiar.** It is the language of evalexpr 11.3.1, with settings for
-  [what its users have asked for](#improvements-on-evalexpr).
+- **Says where a mistake is**, and finds wrong names and wrong types before anything is evaluated.
+- **Takes the values as you have them**: in slots, by name from a map, a struct or a type of your own, or as columns
+  of floats.
+- **Familiar.** It is the language of evalexpr 11, with settings for
+  [what its users have asked for](#improvements-on-evalexpr). [MIGRATING.md](MIGRATING.md) shows how to change over.
 - **Shared between threads** without a lock.
 - **Runs in WebAssembly**, with nothing to import.
 - **Small.** No dependencies, unless you ask for a [feature](#features), and no `unsafe`. It needs Rust
@@ -60,6 +62,23 @@ let price = Compiler::new().names(&["price", "qty"]).compile(
      round(subtotal * (1 - discount) * 100) / 100",
 )?;
 assert_eq!(price.eval(&[Value::Float(8.95), Value::Int(12)])?, Value::Float(91.29));
+# Ok::<(), quickexpr::Error>(())
+```
+
+### Look values up by name
+
+When it is not known in advance which names an expression has, it asks for those it needs. Maps, lists of pairs,
+closures, `Variables` and types of your own that implement `Source` can answer. What an expression assigns can be
+kept:
+
+```rust
+use quickexpr::{Expr, Variables};
+
+let count = Expr::new("seen += 1; seen >= limit")?;
+let mut variables = Variables::from([("seen", 0), ("limit", 2)]);
+assert!(!count.eval_mut(&mut variables)?.as_bool()?);
+assert!(count.eval_mut(&mut variables)?.as_bool()?);
+assert_eq!(variables["seen"].as_int()?, 2);
 # Ok::<(), quickexpr::Error>(())
 ```
 
@@ -93,22 +112,19 @@ assert!(!paid.eval_bool(&[r#""" == "" || """#.into()])?);
 
 ### Call functions written in Rust
 
-A function can also be an expression of its own, compiled once like any other:
-
 ```rust
 use quickexpr::{Compiler, Function, Value};
 
-let vat = Compiler::new().names(&["net"]).compile("net * 1.2")?;
 let functions = [
-    Function::new("vat", move |net| vat.eval(&[net.clone()]).map(Value::into_owned)),
-    Function::new("rate", |currency| match currency.as_str()? {
-        "EUR" => Ok(Value::Float(1.0)),
-        "USD" => Ok(Value::Float(1.25)),
-        _ => Err("no such currency".into()),
+    Function::typed("vat", |net: f64| net * 1.25),
+    Function::typed("rate", |currency: &str| match currency {
+        "EUR" => Ok(1.0),
+        "USD" => Ok(1.5),
+        _ => Err("no such currency"),
     }),
 ];
 let total = Compiler::new().functions(&functions).names(&["price"]).compile(r#"vat(price) * rate("USD")"#)?;
-assert_eq!(total.eval(&[Value::Int(10)])?, Value::Float(15.0));
+assert_eq!(total.eval(&[Value::Int(8)])?, Value::Float(15.0));
 # Ok::<(), quickexpr::Error>(())
 ```
 
@@ -122,13 +138,67 @@ let compiler = Compiler::new().names(&["price", "qty"]).strict().locate_errors()
 // A mistake that no values can make right is found when the expression is compiled.
 let text = "price * qty * (1 - discont)";
 let error = compiler.compile(text).unwrap_err();
-assert_eq!(&text[error.position().unwrap()], "discont");
+assert_eq!(error.show(text).to_string(), "\
+Variable identifier is not bound to anything by context: \"discont\".
+  |
+1 | price * qty * (1 - discont)
+  |                    ^^^^^^^");
 
 // What depends on the values is found when it is evaluated.
 let text = "price > 100 || price / qty > 9";
 let error = compiler.compile(text)?.eval(&[Value::Int(50), Value::Int(0)]).unwrap_err();
-assert_eq!(&text[error.position().unwrap()], "price / qty");
 assert_eq!(error.to_string(), "Error dividing 50 / 0 (at 15..26)");
+# Ok::<(), quickexpr::Error>(())
+```
+
+### Check types before there are values
+
+Who writes a rule gets told at once that it cannot work, and a program that needs a yes or no can refuse a rule that
+gives something else:
+
+```rust
+use quickexpr::{Compiler, Types};
+
+let types = |name: &str| match name {
+    "age" => Some(Types::INT),
+    "country" => Some(Types::STRING),
+    _ => None,
+};
+let text = "age >= 18 && country";
+let error = Compiler::new().check(text, types).unwrap_err();
+assert_eq!(error.show(text).to_string(), "\
+Expected a Value::Boolean, but the type is String.
+  |
+1 | age >= 18 && country
+  |              ^^^^^^^");
+assert_eq!(Compiler::new().check("age >= 18 && country == \"AU\"", types)?, Types::BOOLEAN);
+# Ok::<(), quickexpr::Error>(())
+```
+
+### Calculate whole columns
+
+```rust
+use quickexpr::Compiler;
+
+let total = Compiler::new().names(&["price", "qty"]).compile("price * qty * 1.5")?;
+let mut totals = [0.0; 3];
+total.eval_columns(&[&[2.0, 5.0, 1.0], &[4.0, 10.0, 2.0]], &mut totals)?;
+assert_eq!(totals, [12.0, 75.0, 3.0]);
+# Ok::<(), quickexpr::Error>(())
+```
+
+### Know what is in an expression
+
+`identifiers` lists the names in an expression and what it does with each, `rename` changes them, and `syntax` gives
+its terms as a tree, to translate it to SQL or to refuse some of the language. With the `serde` feature an expression
+is a field of a config like any other.
+
+```rust
+use quickexpr::{Expr, Role};
+
+let rule = Expr::new("max(price, floor.price) * qty > 100")?;
+let names = rule.identifiers().into_iter().filter(|identifier| identifier.role == Role::Read);
+assert_eq!(names.map(|identifier| identifier.name).collect::<Vec<_>>(), ["price", "floor.price", "qty"]);
 # Ok::<(), quickexpr::Error>(())
 ```
 
@@ -141,6 +211,7 @@ assert_eq!(error.to_string(), "Error dividing 50 / 0 (at 15..26)");
 | [`examples/editor.rs`](examples/editor.rs) | the mistakes in a rule, with a mark under each |
 | [`examples/template.rs`](examples/template.rs) | `{{name}}` markers, and values that try to break out |
 | [`examples/limits.rs`](examples/limits.rs) | what expressions that ask for too much get |
+| [`examples/calculator.rs`](examples/calculator.rs) | a calculator for the command line, with variables |
 
 ```bash
 cargo run --example rules
@@ -148,7 +219,8 @@ cargo run --example rules
 
 ## Improvements on evalexpr
 
-These are open in evalexpr's issue tracker in December 2026, and evalexpr 14.0.0 does not have them.
+The language is that of [evalexpr](https://github.com/ISibboI/evalexpr) 11, and these are what its users have asked
+for since:
 
 | | Issues | Here |
 |---|---|---|
@@ -157,40 +229,52 @@ These are open in evalexpr's issue tracker in December 2026, and evalexpr 14.0.0
 | A variable that has another type at the next evaluation | [#167](https://github.com/ISibboI/evalexpr/issues/167) | always |
 | Functions looked up when the expression is compiled | [#77](https://github.com/ISibboI/evalexpr/issues/77) | always |
 | `min(1e19, 2e19)` gives `1e19` and not `9223372036854775807` | [#207](https://github.com/ISibboI/evalexpr/issues/207) | always |
+| Expressions, values and variables of any length without recursion | [#63](https://github.com/ISibboI/evalexpr/issues/63) | always |
+| Values from any struct with serde, and `order.price` for a field of a field | [#29](https://github.com/ISibboI/evalexpr/issues/29), [#117](https://github.com/ISibboI/evalexpr/issues/117) | `Variables::from_serialize` |
+| Expressions in data that serde reads | [#18](https://github.com/ISibboI/evalexpr/issues/18) | feature `serde` |
+| Several sets of variables, one behind the other | [#81](https://github.com/ISibboI/evalexpr/issues/81) | `(&first, &second)` |
+| A variable taken away again | [#188](https://github.com/ISibboI/evalexpr/issues/188) | `Variables::remove` |
+| The names that an expression uses, and its structure | [#37](https://github.com/ISibboI/evalexpr/issues/37), [#137](https://github.com/ISibboI/evalexpr/issues/137) | `Expr::identifiers`, `Expr::syntax` |
+| Leave functions of the language out | [#112](https://github.com/ISibboI/evalexpr/issues/112) | `builtins` |
 | `1 / 16` gives `0.0625` | [#125](https://github.com/ISibboI/evalexpr/issues/125), [#168](https://github.com/ISibboI/evalexpr/issues/168) | `float_division` |
+| `0.1 + 0.2` gives `0.3` | [#111](https://github.com/ISibboI/evalexpr/issues/111), [#115](https://github.com/ISibboI/evalexpr/issues/115), [#140](https://github.com/ISibboI/evalexpr/issues/140) | `decimal` |
 | `true \|\| x` does not evaluate `x`, and `if` only the value it chooses | [#155](https://github.com/ISibboI/evalexpr/issues/155) | `short_circuit` |
 | A member of a list: `list[0]` | [#99](https://github.com/ISibboI/evalexpr/issues/99), [#154](https://github.com/ISibboI/evalexpr/issues/154) | `square_brackets` |
 | Lists of one value and of none: `[1]`, `[]` | [#56](https://github.com/ISibboI/evalexpr/issues/56), [#57](https://github.com/ISibboI/evalexpr/issues/57) | `square_brackets` |
+| `"n-" + 1` gives `"n-1"` | [#42](https://github.com/ISibboI/evalexpr/issues/42) | `join_values` |
+| `len` and `str::substring` in characters | [#202](https://github.com/ISibboI/evalexpr/issues/202) | `characters` |
+| `0b101` and `0o17` | [#193](https://github.com/ISibboI/evalexpr/issues/193) | `rust_numbers` |
+| `1x` is reported as a number that is wrong, not as an unknown name | [#134](https://github.com/ISibboI/evalexpr/issues/134) | `strict` |
 | A variable that is assigned a value of another type | [#67](https://github.com/ISibboI/evalexpr/issues/67), [#165](https://github.com/ISibboI/evalexpr/issues/165) | `untyped_variables` |
-| `1_000` is reported as a number that is wrong, not as an unknown name | [#134](https://github.com/ISibboI/evalexpr/issues/134) | `strict` |
 | Errors that say where they are | [#36](https://github.com/ISibboI/evalexpr/issues/36) | `locate_errors` |
-
-And beyond what was asked for:
-
-- Evaluating is 4.2 times as fast and compiling 1.4 times. See [Speed](#speed).
-- 100,000 nested brackets are an error. They overflow evalexpr's stack, which ends the process.
-- Memory has a limit, so an expression that doubles a string 60 times is an error too.
-- Text from a user can be a value without being escaped, also inside a string.
-- The licence is Apache-2.0. evalexpr is AGPL-3.0 since version 12.
 
 ## Settings
 
-Without them an expression gives what evalexpr 11.3.1 gives, apart from the few differences listed under
-[Coming from evalexpr](#coming-from-evalexpr). Each setting is a method of `Compiler`, and
-[LANGUAGE.md](LANGUAGE.md#settings) has examples.
+Each is a method of `Compiler`, and [LANGUAGE.md](LANGUAGE.md#settings) has examples.
 
 | Setting | |
 |---|---|
-| `names` | the names an expression can read |
+| `names` | the names an expression can read from the slots |
+| `constants` | names with a value that never changes |
 | `functions` | functions written in Rust |
+| `builtins` | which functions of the language there are |
+| `short_names` | `sqrt` for `math::sqrt` |
 | `read_only` | no assignments |
 | `float_division` | dividing always gives a float |
+| `decimal` | `0.1 + 0.2` is `0.3` |
 | `short_circuit` | `&&`, `\|\|` and `if` evaluate only what they need |
 | `square_brackets` | `list[0]`, and lists written `[1, 2]` |
+| `join_values` | `"n-" + 1` is `"n-1"` |
+| `characters` | `len` and `str::substring` count characters, not bytes |
+| `rust_numbers` | `1_000`, `0b101` and `0o17` |
 | `untyped_variables` | a variable can change its type |
 | `strict` | an expression that cannot work does not compile |
+| `late_names` | names that `strict` lets pass, as they are looked up later |
 | `locate_errors` | errors say where in the text they are |
-| `max_operators`, `max_code_len`, `max_built_bytes` | the [limits](#limits) |
+| `integer_min_max` | `min` and `max` start from the largest and the smallest integer |
+| `max_operators`, `max_code_len`, `max_nesting`, `max_built_bytes`, `max_held_bytes` | the [limits](#limits) |
+
+`Compiler::evalexpr_11()` has those that give the answers of evalexpr 11 in every case.
 
 ```rust
 use quickexpr::{Compiler, Value};
@@ -207,15 +291,16 @@ Settings are put into the expression when it is compiled. Those that are off cos
 
 ## Features
 
-Both are off by default. Without them, their functions do not exist.
+All are off by default. Without the first two, their functions do not exist.
 
 | Feature | Adds | Depends on |
 |---|---|---|
 | `regex` | `str::regex_matches` and `str::regex_replace` | [regex](https://crates.io/crates/regex) |
 | `rand` | `random` | [rand](https://crates.io/crates/rand) |
+| `serde` | `Expr`, `Value` and `Variables` in data that is read and written, and `Variables` from any struct | [serde](https://crates.io/crates/serde) |
 
-A pattern written in the expression is compiled once, with it. Memory stays bounded with either feature.
-Time depends on more with `regex`: matching takes as long as the pattern times the text.
+A pattern written in the expression is compiled once, with it. Memory stays bounded with each of them. Matching a
+pattern takes time in proportion to the length of the pattern times that of the text.
 
 ## Limits
 
@@ -225,32 +310,53 @@ An expression that goes over one of these gets an error, and the thread carries 
 |---|---|---|
 | `MAX_OPERATORS` | 1000 | brackets and operators in an expression |
 | `MAX_CODE_LEN` | 4096 | characters outside strings and comments |
+| `MAX_NESTING` | 256 | lists inside each other |
 | `MAX_BUILT_BYTES` | 64 MiB | strings and lists that one evaluation builds; values that are only read do not count |
-| with `regex` | 4096 bytes | a pattern, which may take 10 MiB compiled. Those compiled during an evaluation count in the row above. |
+| with `regex` | 10 MiB | a pattern once it is compiled. Those compiled during an evaluation count in the row above. |
 
-The first three are defaults, which a `Compiler` can raise or lower. The language has no loops, so the
-size of an expression also bounds how many steps it takes. The stack is bounded whatever the limits are:
-at most 256 lists can be inside each other.
+A `Compiler` can raise or lower the first four, and limit what is held at one time with `max_held_bytes`. The
+language has no loops, so the size of an expression also bounds how many steps it takes. Neither compiling nor
+evaluating takes more stack for a longer or a deeper expression.
 
 ## Speed
 
-On one core of an AMD EPYC 9J14:
+On one core of an Intel Xeon E5-2699 v4:
 
 | | evalexpr 14.0.0 | quickexpr | Faster |
 |---|---|---|---|
-| Evaluate `age >= 18` | 101 ns | 42 ns | 2.4x |
-| Evaluate `round(price * 1.1 * 100) / 100` | 282 ns | 68 ns | 4.1x |
-| Evaluate `role == "admin" \|\| role == "editor" && owner` | 241 ns | 72 ns | 3.4x |
-| Evaluate 150 operands with 4 variables | 11,670 ns | 1,499 ns | 7.8x |
-| Match an email address with a regular expression | 14,641 ns | 79 ns | 184x |
-| Compile `age >= 18` | 519 ns | 520 ns | 1.0x |
-| Compile `round(price * 1.1 * 100) / 100` | 1,749 ns | 1,130 ns | 1.5x |
+| Evaluate `age >= 18` | 192 ns | 48 ns | 4.0x |
+| Evaluate `round(price * 1.1 * 100) / 100` | 453 ns | 65 ns | 7.0x |
+| Evaluate `role == "admin" \|\| role == "editor" && owner` | 399 ns | 93 ns | 4.3x |
+| Evaluate 150 operands with 4 variables | 21,536 ns | 1,243 ns | 17.3x |
+| Match an email address with a regular expression | 27,254 ns | 120 ns | 226x |
+| Compile `age >= 18` | 871 ns | 426 ns | 2.0x |
+| Compile `round(price * 1.1 * 100) / 100` | 2,734 ns | 825 ns | 3.3x |
 
-Over all the expressions measured, evaluating is 4.2 times as fast and compiling 1.4 times (geometric
-means, without the regular expression). evalexpr also compiles once here, and is given its values in
-the fastest way we found. Its regular expressions are compiled at every evaluation, and quickexpr's
-once. [compare/](compare/README.md) has every number, the same tables for 11.3.1, and how it was
-measured. To run it yourself:
+Over all the expressions measured, evaluating is 6.6 times as fast and compiling 2.6 times (geometric means, without the
+regular expression). evalexpr also compiles once here, and is given its values in the fastest way we found. Its regular
+expressions are compiled at every evaluation, and quickexpr's once.
+
+Nanoseconds to evaluate an expression that is compiled once, beside other crates. A dash is for those that have only
+numbers:
+
+| | `x * 2 + 1` | `(a + b) * c - d / 2` | `age >= 18` | `age >= 18 && country == "AU"` |
+|---|---:|---:|---:|---:|
+| quickexpr | 53 | 73 | 36 | 69 |
+| quickexpr, by name | 116 | 293 | 104 | 190 |
+| quickexpr, floats | 16 | 23 | - | - |
+| quickexpr, columns | 1.3 | 3.9 | - | - |
+| evalexpr | 396 | 888 | 272 | 509 |
+| fasteval | 25 | 92 | - | - |
+| fasteval, `unsafe-vars` | 16 | 42 | - | - |
+| meval | 33 | 72 | - | - |
+| exmex | 33 | 44 | - | - |
+| rhai | 281 | 614 | 216 | 427 |
+| cel | 207 | 567 | 283 | 526 |
+| zen-expression | 244 | 435 | 100 | 189 |
+
+`eval` takes values of any type, `eval_with` looks them up by name, `eval_floats` takes floats, and `eval_columns` a
+thousand rows at once, of which this is one. [compare/](compare/README.md) has every number, compiling and memory, the
+tables for evalexpr 11.3.1, and how it was measured. To run it yourself:
 
 ```bash
 cd compare/latest && cargo bench
@@ -258,43 +364,29 @@ cd compare/latest && cargo bench
 
 ## Coming from evalexpr
 
-The language is that of [evalexpr](https://github.com/ISibboI/evalexpr) 11.3.1, with the same results
-and the same error messages but for the differences below. The tests put a million generated expressions to
-both.
+[MIGRATING.md](MIGRATING.md) says for every public item of evalexpr 11 what to write instead. Expressions stay as
+they are. `Compiler::evalexpr_11()` gives the same results and the same error messages, and the tests put millions of
+generated expressions to both.
 
-| evalexpr 11 | quickexpr |
-|---|---|
-| `build_operator_tree(text)` | `Expr::new(text)` |
-| `tree.eval()` | `expr.eval(&[])` |
-| `tree.eval_boolean_with_context(&context)` | `expr.eval_bool(&values)` |
-| `context.set_value("age".into(), 21.into())` | `Compiler::new().names(&["age"])` once, then `Value::Int(21)` in each evaluation |
-| `eval_with_context` | `Compiler::new().read_only()` |
-| `eval_with_context_mut` | the default, except that assignments are gone when the evaluation ends |
-| `context.set_function("f".into(), Function::new(f))` | `Compiler::new().functions(&[Function::new("f", f)])` once |
-
-`min` and `max` of floats too large for an integer give the right float, where evalexpr gives the largest
-or the smallest integer. The other differences are errors where evalexpr does something else:
-
-- a substring that cuts a character in half, where evalexpr panics;
-- an expression over the limits on operators, length and lists inside each other, where evalexpr can
-  overflow the stack;
-- an evaluation or a pattern over the limits on memory, where evalexpr takes all there is;
-- `min` and `max` of a list that is empty, where evalexpr gives an integer.
-
-evalexpr's feature `regex_support` is `regex` here, and `rand` is `rand`.
+`Compiler::new()` differs from it in two ways: it has lower [limits](#limits), and `min` and `max` look only at the
+values they are given, so that `min(1e19, 2e19)` is `1e19`.
 
 ## Tests
 
 | Where | What |
 |---|---|
-| `tests/language.rs` | evalexpr's own tests, ported, and cases for what they leave open |
+| `tests/language.rs` | evalexpr 11.3.1's own tests, all 596 assertions, and cases for what they leave open |
 | `tests/settings.rs` | what each setting changes, and what it does not |
 | `tests/settings_random.rs` | generated expressions, with an interpreter of its own to say what is right |
-| `tests/slots.rs` | values in slots: types, hostile text, slots inside strings, threads |
-| `tests/limits.rs` | the limits on size, on a 2 MiB stack |
-| `tests/regex.rs`, `tests/rand.rs` | the two features, and what patterns and replacements may take |
+| `tests/slots.rs`, `tests/sources.rs`, `tests/names.rs` | values in slots and by name, and what is done with names |
+| `tests/floats.rs`, `tests/decimal.rs` | evaluating floats and columns of them, and decimal numbers |
+| `tests/check.rs` | types that are found without an evaluation, and evaluations that agree |
+| `tests/syntax.rs` | the terms of an expression, put together to the same expression again |
+| `tests/limits.rs`, `tests/unlimited.rs` | the limits, and expressions of 100,000 operators without them, on a 2 MiB stack |
+| `tests/regex.rs`, `tests/rand.rs`, `tests/serde.rs` | the features |
 | `tests/docs.rs` | every example in LANGUAGE.md |
-| `compare/` | the same expressions put to evalexpr 11.3.1, pinned and generated |
+| `compare/` | the same expressions put to evalexpr 11.3.1, pinned and generated, and those of programs that use it |
+| `fuzz/` | any text at all |
 
 ```bash
 cargo test --all-features
