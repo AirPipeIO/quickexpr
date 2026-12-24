@@ -1,8 +1,10 @@
 //! A tree to the steps that evaluate it.
 
 use crate::builtin::Builtin;
+use crate::cell::{self, Cell, Few, Registers, Tag};
 use crate::error::{Error, Span};
-use crate::run::{fold, End, Extra, Late, Many, Operand, Program, Setup, Slots, Step, Variable, Work};
+use crate::frame::fold;
+use crate::program::{Code, Constants, Extra, Input, Named, Program, Setup, Step, Variable, FEW};
 use crate::settings::unknown;
 use crate::token::{Binary, Lexer, Name, Piece, Source};
 use crate::tree::{parse, Kind, Tree, Unary};
@@ -10,28 +12,27 @@ use crate::value::Value;
 use crate::{Compiler, Part};
 use std::collections::HashMap;
 
+/// The registers of slots and constants come after those that the steps write, whose number is known at the
+/// end. Until then they are numbers from these on. There are fewer steps than that: a tree has one node for
+/// each byte of the text at most, and that has less than `u32::MAX / 4` bytes.
+const INPUT: u32 = 1 << 30;
+const CONSTANT: u32 = 1 << 31;
+
+/// This many slots, and constants, are always loaded before the first step. Where a part of an expression
+/// may be skipped, more than these are loaded by a step of their own, so that skipping it saves that too.
+const LOADED: usize = 8;
+
 /// Where the value of a finished part of the tree is.
 #[derive(Clone, Copy)]
 enum Item {
     Constant(u32),
+    /// In the register of one of the slots that are loaded.
     Slot(u32),
+    /// In the variable of this number. One that waits here when the variable gets another value is copied
+    /// to its register first.
+    Variable(u32),
+    /// In the register that belongs to the item's own place.
     Register,
-}
-
-/// A step's work, before it is known where its operands are.
-#[derive(Clone, Copy)]
-enum Shape {
-    Unary(Unary),
-    Binary(Binary),
-    Call(Builtin),
-    CallMany(Builtin),
-    Custom(u32),
-    /// A call of a function that only the evaluation knows.
-    Late(u32),
-    Tuple,
-    Join,
-    /// This many indexes, one into what the one before it gives.
-    Index,
 }
 
 /// A part of the tree that is not always evaluated.
@@ -40,9 +41,9 @@ struct Branch {
     depth: usize,
     /// The step that skips the part.
     skip: usize,
-    /// The items and registers when the part starts.
+    /// The items when the part starts, and the variables that were certain to have a value.
     items: usize,
-    in_use: u32,
+    certain: usize,
 }
 
 /// What to do at a node that decides which of its operands are evaluated.
@@ -87,34 +88,53 @@ impl<'t> Table<'t> {
     }
 }
 
+/// What is known about a variable at a step.
+#[derive(Clone, Copy, Default)]
+struct State {
+    /// Something may have given it a value, so that reading it is no mistake.
+    given: bool,
+    /// It has a value, whatever was skipped before.
+    certain: bool,
+    /// Its slot is among those that are read.
+    read: bool,
+}
+
 struct Lower<'c> {
     compiler: &'c Compiler<'c>,
     lexer: &'c Lexer<'c>,
     setup: Setup,
     extra: Extra,
-    /// The names the expression assigns to.
-    assigned: Table<'c>,
     /// Whether it also assigns to names that only an evaluation knows.
     any_assigned: bool,
     /// The slots of the compiler's names, made when there are many names and they are looked for often.
     names: Table<'c>,
     looked: usize,
-    /// What the steps so far leave for later ones, in order. Registers are used in this order
-    /// too, so the number in use says which is next.
+    /// What the steps so far leave for later ones, in order.
     items: Vec<Item>,
-    in_use: u32,
     registers: u32,
     steps: Vec<Step>,
     /// The constants of the steps, and those that wait in `items`.
     constants: Vec<Value<'static>>,
-    operands: Vec<Operand>,
+    /// How many of them are loaded before the first step.
+    loaded: usize,
+    operands: Vec<u32>,
+    /// The names that the expression assigns to, and where each is in `variables`.
+    assigned: Table<'c>,
     variables: Vec<Variable>,
-    /// Where each variable is in `variables`.
-    places: Table<'c>,
-    slots: Slots,
+    states: Vec<State>,
+    /// The variables that are certain to have a value by now, in the order they became it.
+    certain: Vec<u32>,
+    /// The slots that are loaded before the first step, and how many of them are for no variable.
+    inputs: Vec<Input>,
+    slots: u32,
+    needs: u32,
+    /// Whether any part so far may be skipped.
+    branched: bool,
     branches: Vec<Branch>,
     /// Where the steps of the last branch end, which is where a step goes on that skips them.
     joined: usize,
+    /// The same for the last `&&` or `||`, whose value is a boolean.
+    decided: usize,
     /// Where the node is that steps are made of, if errors are to say it.
     at: Span,
     /// Lists that the expression writes.
@@ -138,24 +158,28 @@ pub(crate) fn compile(compiler: &Compiler<'_>, parts: &[Part<'_>]) -> Result<Pro
             max_nesting: compiler.max_nesting,
             untyped: compiler.untyped_variables,
             deep: false,
-            extra: None,
         },
         extra: Extra::default(),
-        assigned: Table::default(),
         any_assigned: false,
         names: Table::default(),
         looked: 0,
         items: Vec::with_capacity(8),
-        in_use: 0,
         registers: 0,
         steps: Vec::new(),
         constants: Vec::new(),
+        loaded: 0,
         operands: Vec::new(),
+        assigned: Table::default(),
         variables: Vec::new(),
-        places: Table::default(),
-        slots: Slots::default(),
+        states: Vec::new(),
+        certain: Vec::new(),
+        inputs: Vec::new(),
+        slots: 0,
+        needs: 0,
+        branched: false,
         branches: Vec::new(),
         joined: usize::MAX,
+        decided: usize::MAX,
         at: Span::NONE,
         lists: 0,
         #[cfg(feature = "regex")]
@@ -167,11 +191,11 @@ pub(crate) fn compile(compiler: &Compiler<'_>, parts: &[Part<'_>]) -> Result<Pro
     }
     // A part that always fails ends the program: what comes after it is never reached.
     let end = match lower.tree(&tree, root) {
-        Ok(()) => lower.end(),
+        Ok(()) => lower.operand(),
         Err(error) if compiler.strict => return Err(error),
         Err(error) => {
             lower.fail(error);
-            End::Value(Operand::Constant(0))
+            0
         }
     };
     if compiler.locate_errors {
@@ -179,30 +203,51 @@ pub(crate) fn compile(compiler: &Compiler<'_>, parts: &[Part<'_>]) -> Result<Pro
     }
     #[cfg(feature = "regex")]
     {
-        lower.extra.patterns = lower.patterns.all;
+        lower.extra.patterns = std::mem::take(&mut lower.patterns.all);
     }
-    if !lower.extra.is_empty() {
-        lower.setup.extra = Some(Box::new(lower.extra));
-    }
-    Ok(Program {
-        steps: lower.steps.into(),
-        end,
-        constants: lower.constants.into(),
-        operands: lower.operands.into(),
-        variables: lower.variables.into(),
-        needs: lower.slots.as_slice().iter().max().map_or(0, |slot| *slot as usize + 1),
-        slots: lower.slots,
-        registers: lower.registers as usize,
-        setup: lower.setup,
-    })
+    Ok(lower.program(end))
 }
 
 impl<'c> Lower<'c> {
+    fn program(mut self, end: u32) -> Program {
+        let (constants, texts) = split(self.constants);
+        // Now the registers of slots and constants have their numbers.
+        let written = self.registers.max(1);
+        let constant = written + self.slots;
+        let register = |at: u32| match at {
+            CONSTANT.. => at - CONSTANT + constant,
+            INPUT.. => at - INPUT + written,
+            at => at,
+        };
+        for step in &mut self.steps {
+            (step.a, step.b) = (register(step.a), register(step.b));
+        }
+        self.operands.iter_mut().for_each(|operand| *operand = register(*operand));
+        self.inputs.iter_mut().for_each(|input| input.to = register(input.to));
+        for named in &mut self.extra.named {
+            (named.name, named.value) = (register(named.name), register(named.value));
+        }
+        Program {
+            steps: self.steps.into(),
+            end: register(end),
+            inputs: self.inputs.into(),
+            constants: ready(constants, constant, self.loaded),
+            texts,
+            operands: self.operands.into(),
+            variables: self.variables.into(),
+            needs: self.needs as usize,
+            written: written as usize,
+            registers: constant as usize + self.loaded,
+            setup: self.setup,
+            extra: if self.extra.is_empty() { None } else { Some(Box::new(self.extra)) },
+        }
+    }
+
     /// The mistakes that a strict compiler refuses.
     fn check(&mut self, tree: &Tree) -> Result<(), Error> {
         let known = |name: &str| {
             let slot = || self.compiler.names.contains(&name);
-            self.compiler.late_names || self.any_assigned || self.assigned.get(name).is_some() || slot()
+            self.compiler.late_names || self.is_assigned(name) || slot()
         };
         self.compiler.check(tree, self.lexer, known)
     }
@@ -222,10 +267,9 @@ impl<'c> Lower<'c> {
             };
             path.truncate(branch.depth);
             self.items.truncate(branch.items);
-            self.in_use = branch.in_use;
             self.fail(error);
             // For the steps that would follow, which are never reached.
-            self.push(Item::Register);
+            self.push_register();
         }
         Ok(())
     }
@@ -268,6 +312,13 @@ impl<'c> Lower<'c> {
                 continue;
             }
             path.pop();
+            // An assignment knows its name.
+            if let Some(&Visit { node: outer, done: 1, .. }) = path.last() {
+                if matches!(tree[outer].kind, Kind::Assign(_)) && self.target(node.kind).is_some() {
+                    self.push_constant(Value::Empty);
+                    continue;
+                }
+            }
             // A call reads the list that is its argument member by member, and a member of a member is
             // read in one go.
             let part = match node.kind {
@@ -298,13 +349,12 @@ impl<'c> Lower<'c> {
                 if self.is_ready(tree, yes) && self.is_ready(tree, no) {
                     return Ok(Next::Operand);
                 }
-                let test = self.operand();
-                self.begin(depth, Step::Unless { test, skip: 0 });
+                self.begin(depth, Code::Unless);
             }
             (Kind::If, 2) if inside => {
                 self.settle();
                 let skip = self.steps.len();
-                self.step(Step::Jump(0));
+                self.step(Code::Jump, 0, None, None);
                 self.join(false);
                 if let Some(branch) = self.branches.last_mut() {
                     branch.skip = skip;
@@ -313,24 +363,28 @@ impl<'c> Lower<'c> {
             (Kind::If, 3) if inside => {
                 self.settle();
                 self.join(true);
-                self.push(Item::Register);
+                self.push_register();
                 return Ok(Next::Done);
             }
             (Kind::Binary(operator), 1) => {
                 let decides = operator == Binary::OrElse;
-                let (test, to) = match self.items.last() {
-                    Some(Item::Constant(left)) if self.constants[*left as usize].as_bool()? == decides => return Ok(Next::Done),
-                    Some(Item::Slot(slot)) => (Operand::Slot(*slot), self.in_use),
-                    Some(Item::Register) => (Operand::Register(self.in_use - 1), self.in_use - 1),
-                    _ => return Ok(Next::Operand),
-                };
+                if let Some(Item::Constant(left)) = self.items.last() {
+                    let decided = self.constants[*left as usize].as_bool()? == decides;
+                    return Ok(if decided { Next::Done } else { Next::Operand });
+                }
                 if !kids.next().is_some_and(|right| self.is_ready(tree, right)) {
-                    self.begin(depth, Step::Decide { when: decides, test, to, skip: 0 });
+                    self.begin(depth, if decides { Code::IfTrue } else { Code::IfFalse });
                 }
             }
-            (Kind::Binary(operator), 2) if inside => {
-                self.work(Shape::Binary(operator), 2)?;
+            (Kind::Binary(_), 2) if inside => {
+                if !self.is_boolean() {
+                    // This gives the value back, or the error of one that is no boolean.
+                    let right = self.operand();
+                    self.step(Code::And, self.next(), Some(right), Some(right));
+                    self.push_register();
+                }
                 self.join(true);
+                self.decided = self.steps.len();
                 return Ok(Next::Done);
             }
             _ => {}
@@ -338,31 +392,51 @@ impl<'c> Lower<'c> {
         Ok(Next::Operand)
     }
 
-    /// Start a part that this step can skip.
-    fn begin(&mut self, depth: usize, step: Step) {
+    /// Start a part that is skipped after a look at the last item.
+    fn begin(&mut self, depth: usize, code: Code) {
+        self.keep_all(1);
+        let test = self.operand();
         let skip = self.steps.len();
-        self.step(step);
-        self.branches.push(Branch { depth, skip, items: self.items.len(), in_use: self.in_use });
+        self.step(code, self.next(), Some(test), None);
+        self.registers = self.registers.max(self.next() + 1);
+        self.branched = true;
+        self.branches.push(Branch { depth, skip, items: self.items.len(), certain: self.certain.len() });
     }
 
     /// Let the step that skips the last part go on here, and say whether that was the last of its node.
     fn join(&mut self, last: bool) {
         let here = self.steps.len();
         let Some(branch) = self.branches.last() else { return };
-        if let Step::Unless { skip, .. } | Step::Decide { skip, .. } | Step::Jump(skip) = &mut self.steps[branch.skip] {
-            *skip = here as u32;
+        self.steps[branch.skip].b = here as u32;
+        // What was assigned to in the part may not have been.
+        for variable in self.certain.drain(branch.certain..) {
+            self.states[variable as usize].certain = false;
         }
         if last {
             self.branches.pop();
-            self.joined = here;
         }
+        self.joined = here;
     }
 
     /// Take the last item and put it in the register that is next, where all branches leave their value.
     fn settle(&mut self) {
         let operand = self.operand();
-        if !matches!(operand, Operand::Register(_)) {
-            self.step(Step::Work(Work::Copy(operand), self.in_use));
+        if operand != self.next() {
+            self.step(Code::Copy, self.next(), Some(operand), None);
+            self.registers = self.registers.max(self.next() + 1);
+        }
+    }
+
+    /// Whether the last item is certain to be a boolean, in its register.
+    fn is_boolean(&self) -> bool {
+        use Code::*;
+        let here = self.steps.len();
+        match (self.items.last(), self.steps.last()) {
+            (Some(Item::Register), _) if self.decided == here => true,
+            (Some(Item::Register), Some(step)) if self.joined != here && step.to == self.next() - 1 => {
+                matches!(step.code, Not | Eq | Ne | Gt | Lt | Ge | Le | And | Or | AndThen | OrElse)
+            }
+            _ => false,
         }
     }
 
@@ -385,6 +459,7 @@ impl<'c> Lower<'c> {
         }
     }
 
+    /// Find the variables, which have the first registers.
     fn find_assigned(&mut self, tree: &Tree) {
         if self.compiler.read_only {
             return;
@@ -392,14 +467,90 @@ impl<'c> Lower<'c> {
         for (at, node) in tree.nodes.iter().enumerate() {
             if let (Kind::Assign(_), Some(target)) = (node.kind, tree.first(at as u32)) {
                 match self.target(tree[target].kind) {
-                    Some(name) => self.assigned.add(name, 0),
+                    Some(name) => self.add_variable(name),
                     None => self.any_assigned = true,
                 }
             }
         }
         if self.any_assigned {
             for name in self.compiler.names {
-                self.variable(name);
+                self.add_variable(name);
+            }
+            for node in &tree.nodes {
+                if let Kind::Read(name) = node.kind {
+                    self.add_variable(self.lexer.name(name));
+                }
+            }
+            for variable in 0..self.variables.len() as u32 {
+                self.read_slot(variable);
+            }
+        }
+        self.registers = self.variables.len() as u32;
+    }
+
+    /// Add the variable of this name, which starts from its slot if it was given one.
+    fn add_variable(&mut self, name: &'c str) {
+        if self.assigned.get(name).is_some() {
+            return;
+        }
+        let slot = self.slot_of(name);
+        self.assigned.add(name, self.variables.len() as u32);
+        self.variables.push(Variable { name: name.into(), slot });
+        let given = slot.is_some() || self.any_assigned || self.compiler.late_names;
+        self.states.push(State { given, certain: slot.is_some(), read: false });
+    }
+
+    /// The first time that a variable is needed, so is the slot it starts from.
+    fn read_slot(&mut self, variable: u32) {
+        if let (Some(slot), false) = (self.variables[variable as usize].slot, self.states[variable as usize].read) {
+            self.states[variable as usize].read = true;
+            self.inputs.push(Input { slot, to: variable });
+            self.needs = self.needs.max(slot + 1);
+        }
+    }
+
+    /// From here on, up to the end of the branch, a variable has a value.
+    fn set_certain(&mut self, variable: u32) {
+        let state = &mut self.states[variable as usize];
+        state.given = true;
+        if !state.certain {
+            state.certain = true;
+            self.certain.push(variable);
+        }
+    }
+
+    /// Emit what makes sure that a variable has a value, unless that is certain.
+    fn load(&mut self, variable: u32) -> Result<(), Error> {
+        self.read_slot(variable);
+        if !self.states[variable as usize].given && self.compiler.strict {
+            return Err(unknown(&self.variables[variable as usize].name));
+        }
+        if !self.states[variable as usize].certain {
+            self.step(Code::Load, variable, None, None);
+            // Something can have given it a value only if this step does not fail.
+            let given = self.states[variable as usize].given;
+            self.set_certain(variable);
+            self.states[variable as usize].given = given;
+        }
+        Ok(())
+    }
+
+    /// Copy the variables that wait to be read to registers, but for the last `but` items.
+    fn keep_all(&mut self, but: usize) {
+        if !self.variables.is_empty() {
+            self.keep(but, |_| true);
+        }
+    }
+
+    fn keep(&mut self, but: usize, which: impl Fn(u32) -> bool) {
+        for at in 0..self.items.len().saturating_sub(but) {
+            if let Item::Variable(variable) = self.items[at] {
+                if which(variable) {
+                    let to = self.variables.len() as u32 + at as u32;
+                    self.step(Code::Copy, to, Some(variable), None);
+                    self.registers = self.registers.max(to + 1);
+                    self.items[at] = Item::Register;
+                }
             }
         }
     }
@@ -415,23 +566,7 @@ impl<'c> Lower<'c> {
 
     /// Whether the expression may assign to this name.
     fn is_assigned(&self, name: &str) -> bool {
-        self.any_assigned || self.assigned.get(name).is_some()
-    }
-
-    /// The variable of this name, which starts from its slot if it was given one.
-    fn variable(&mut self, name: &'c str) -> u32 {
-        if let Some(place) = self.places.get(name) {
-            return place;
-        }
-        let slot = self.slot_of(name);
-        if let Some(slot) = slot {
-            self.slots.push(slot);
-        }
-        let place = self.variables.len() as u32;
-        let given = slot.is_some() || self.any_assigned || self.compiler.late_names;
-        self.variables.push(Variable { name: name.into(), slot, given });
-        self.places.add(name, place);
-        place
+        self.assigned.get(name).is_some()
     }
 
     fn slot_of(&mut self, name: &str) -> Option<u32> {
@@ -449,13 +584,17 @@ impl<'c> Lower<'c> {
         self.names.get(name)
     }
 
+    /// The register that belongs to the next item.
     #[inline]
-    fn push(&mut self, item: Item) {
-        if let Item::Register = item {
-            self.in_use += 1;
-            self.registers = self.registers.max(self.in_use);
-        }
-        self.items.push(item);
+    fn next(&self) -> u32 {
+        (self.variables.len() + self.items.len()) as u32
+    }
+
+    /// Leave the result of a step, which is in the register that belongs to it.
+    #[inline]
+    fn push_register(&mut self) {
+        self.items.push(Item::Register);
+        self.registers = self.registers.max(self.next());
     }
 
     fn push_constant(&mut self, value: Value<'static>) {
@@ -463,14 +602,12 @@ impl<'c> Lower<'c> {
         self.items.push(Item::Constant(self.constants.len() as u32 - 1));
     }
 
-    fn pop(&mut self) -> Option<Item> {
-        let item = self.items.pop();
-        match item {
-            Some(Item::Register) => self.in_use -= 1,
-            Some(Item::Constant(at)) => drop(self.take_constant(at)),
-            _ => {}
+    /// Drop the last item. If it is a constant, no step uses that, and this gives it.
+    fn pop(&mut self) -> Option<Value<'static>> {
+        match self.items.pop() {
+            Some(Item::Constant(at)) => Some(self.take_constant(at)),
+            _ => None,
         }
-        item
     }
 
     /// Take a constant that no step uses.
@@ -481,63 +618,137 @@ impl<'c> Lower<'c> {
         }
     }
 
-    /// Take the last item as an operand. The last register in use is the last item that has one.
+    /// Take the last item, and give the register that it is in.
     #[inline]
-    fn operand(&mut self) -> Operand {
+    fn operand(&mut self) -> u32 {
         match self.items.pop() {
-            Some(Item::Constant(at)) => Operand::Constant(at),
-            Some(Item::Slot(slot)) => Operand::Slot(slot),
-            Some(Item::Register) | None => {
-                self.in_use -= 1;
-                Operand::Register(self.in_use)
+            Some(Item::Constant(at)) if self.branched && at as usize >= LOADED => {
+                let to = self.next();
+                self.step_with(Code::Constant, to, None, at);
+                self.registers = self.registers.max(to + 1);
+                to
             }
+            Some(Item::Constant(at)) => {
+                self.loaded = self.loaded.max(at as usize + 1);
+                CONSTANT + at
+            }
+            Some(Item::Slot(at)) => INPUT + at,
+            Some(Item::Variable(at)) => at,
+            Some(Item::Register) | None => self.next(),
         }
     }
 
-    /// Take the last `n` items as operands.
-    fn many(&mut self, n: usize) -> Many {
+    /// Take the last `n` items as the operands of a step that takes any number, and give the place of the
+    /// first.
+    fn many(&mut self, n: usize) -> u32 {
         let start = self.operands.len();
         for _ in 0..n {
             let operand = self.operand();
             self.operands.push(operand);
         }
         self.operands[start..].reverse();
-        Many { start: start as u32, len: n as u32 }
+        start as u32
     }
 
-    /// Add a step that works on the last `n` items, or do the work now if they are constants.
+    /// Add a step that works on the last one or two items, or do the work now if they are constants.
     #[inline]
-    fn work(&mut self, shape: Shape, n: usize) -> Result<(), Error> {
-        let from = self.items.len() - n;
-        let folds = match shape {
-            Shape::Call(function) | Shape::CallMany(function) => function.folds(),
-            Shape::Custom(_) | Shape::Late(_) => false,
-            _ => true,
-        };
-        if folds && self.items[from..].iter().all(|item| matches!(item, Item::Constant(_))) {
-            let value = self.fold(shape, n)?;
+    fn work(&mut self, code: Code, function: Builtin, n: usize) -> Result<(), Error> {
+        if let Some(value) = self.fold_scalars(code, n) {
+            (0..n).for_each(|_| drop(self.pop()));
             self.push_constant(value);
             return Ok(());
         }
-        let work = match shape {
-            #[cfg(feature = "regex")]
-            Shape::CallMany(function) if self.pattern(function, n).is_some() => {
-                Work::Pattern(self.patterns.all.len() as u32 - 1, self.many(n))
+        let folds = !matches!(code, Code::Call | Code::Make | Code::CallTwo) || function.folds();
+        if folds && self.are_constants(n) {
+            return self.fold(Step { code, function, to: 0, a: 1, b: 2 }, n);
+        }
+        let b = if n == 2 { Some(self.operand()) } else { None };
+        let a = self.operand();
+        self.step(code, self.next(), Some(a), b);
+        if let Some(step) = self.steps.last_mut() {
+            step.function = function;
+        }
+        self.push_register();
+        Ok(())
+    }
+
+    /// The same for one that works on any number of them.
+    fn work_many(&mut self, code: Code, function: Builtin, n: usize) -> Result<(), Error> {
+        let mut step = Step { code, function, to: 0, a: 0, b: n as u32 };
+        let folds = code != Code::CallMany || function.folds();
+        if folds && self.are_constants(n) {
+            return self.fold(step, n);
+        }
+        #[cfg(feature = "regex")]
+        if code == Code::CallMany {
+            if let Some(pattern) = self.pattern(function, n) {
+                if n == 2 {
+                    // The pattern itself is the second.
+                    self.pop();
+                    let text = self.operand();
+                    self.step_with(Code::Matches, self.next(), Some(text), pattern);
+                    self.push_register();
+                    return Ok(());
+                }
+                (step.code, step.b) = (Code::Replace, pattern);
             }
-            Shape::Unary(operator) => Work::Unary(operator, self.operand()),
-            Shape::Call(function) => Work::Call(function, self.operand()),
-            Shape::Binary(operator) => {
-                let right = self.operand();
-                Work::Binary(operator, self.operand(), right)
-            }
-            Shape::CallMany(function) => Work::CallMany(function, self.many(n)),
-            Shape::Custom(function) => Work::Custom(function, self.operand()),
-            Shape::Late(function) => Work::Late(function, self.operand()),
-            Shape::Tuple => Work::Tuple(self.many(n)),
-            Shape::Join => Work::Join(self.many(n)),
-            Shape::Index => Work::Index(self.many(n)),
+        }
+        if n == 2 && code == Code::CallMany && function.takes_two() {
+            let code = if function == Builtin::Contains { Code::Contains } else { Code::CallTwo };
+            return self.work(code, function, 2);
+        }
+        step.a = self.many(n);
+        step.to = self.next();
+        self.add(step);
+        self.push_register();
+        Ok(())
+    }
+
+    fn are_constants(&self, n: usize) -> bool {
+        self.items[self.items.len() - n..].iter().all(|item| matches!(item, Item::Constant(_)))
+    }
+
+    /// What an operator gives for the last items, if they are constant numbers or booleans.
+    #[inline]
+    fn fold_scalars(&self, code: Code, n: usize) -> Option<Value<'static>> {
+        let cell = |item: &Item| match item {
+            Item::Constant(at) => Some(Cell::of(&self.constants[*at as usize], Tag::Constant, *at as usize)),
+            _ => None,
         };
-        self.result(work);
+        let done = match (code, &self.items[self.items.len() - n..]) {
+            (_, [a, b]) => cell::binary(code.operator()?, cell(a)?, cell(b)?),
+            (Code::Neg, [a]) => cell::unary(Unary::Neg, cell(a)?),
+            (Code::Not, [a]) => cell::unary(Unary::Not, cell(a)?),
+            _ => None,
+        };
+        done?.scalar()
+    }
+
+    /// Do a step now, and leave its value in the place of the last `n` items, which are its operands.
+    fn fold(&mut self, step: Step, n: usize) -> Result<(), Error> {
+        let mut values: Vec<_> = (0..n).map(|_| self.pop().unwrap_or(Value::Empty)).collect();
+        values.reverse();
+        let size = n.saturating_mul(std::mem::size_of::<Value>());
+        let value = if step.code == Code::Tuple && !self.setup.deep && size <= self.setup.max_built.min(self.setup.max_held) {
+            Value::Tuple(values)
+        } else {
+            let (constants, texts) = split(values);
+            fold(step, &Program {
+                steps: Box::default(),
+                end: 0,
+                inputs: Box::default(),
+                constants: Constants::Many(constants.into(), n),
+                texts,
+                operands: (1..=n as u32).collect(),
+                variables: Box::default(),
+                needs: 0,
+                written: 1,
+                registers: 1 + n,
+                setup: self.setup,
+                extra: None,
+            })?
+        };
+        self.push_constant(value);
         Ok(())
     }
 
@@ -553,56 +764,31 @@ impl<'c> Lower<'c> {
         }
     }
 
-    /// Take the last `n` items, which are constants, and work on them.
-    fn fold(&mut self, shape: Shape, n: usize) -> Result<Value<'static>, Error> {
-        let mut constant = || match self.items.pop() {
-            Some(Item::Constant(at)) => self.take_constant(at),
-            _ => Value::Empty,
-        };
-        let (first, second) = (Operand::Register(0), Operand::Register(1));
-        let one = match shape {
-            Shape::Unary(operator) => Work::Unary(operator, first),
-            Shape::Call(function) => Work::Call(function, first),
-            Shape::Binary(operator) => {
-                let right = constant();
-                return fold(Work::Binary(operator, first, second), &[], &mut [constant(), right], &self.setup);
-            }
-            _ => {
-                let mut values: Vec<_> = (0..n).map(|_| constant()).collect();
-                values.reverse();
-                let operands: Vec<_> = (0..n as u32).map(Operand::Register).collect();
-                let many = Many { start: 0, len: n as u32 };
-                let work = match shape {
-                    Shape::CallMany(function) => Work::CallMany(function, many),
-                    Shape::Index => Work::Index(many),
-                    Shape::Join => Work::Join(many),
-                    _ => Work::Tuple(many),
-                };
-                return fold(work, &operands, &mut values, &self.setup);
-            }
-        };
-        fold(one, &[], &mut [constant()], &self.setup)
-    }
-
-    /// Add a step whose result goes to the next register.
     #[inline]
-    fn result(&mut self, work: Work) {
-        self.step(Step::Work(work, self.in_use));
-        self.push(Item::Register);
+    fn step(&mut self, code: Code, to: u32, a: Option<u32>, b: Option<u32>) {
+        self.add(Step { code, function: Builtin::If, to, a: a.unwrap_or(0), b: b.unwrap_or(0) });
     }
 
     #[inline]
-    fn step(&mut self, step: Step) {
+    fn add(&mut self, step: Step) {
         self.steps.push(step);
         if self.compiler.locate_errors {
             self.extra.spans.push(self.at);
         }
     }
 
+    /// Add a step with this in the place of its second operand.
+    fn step_with(&mut self, code: Code, to: u32, a: Option<u32>, b: u32) {
+        self.step(code, to, a, None);
+        if let Some(step) = self.steps.last_mut() {
+            step.b = b;
+        }
+    }
+
     /// Add a step that always fails.
     fn fail(&mut self, error: Error) {
         self.extra.failures.push(error);
-        self.step(Step::Fail(self.extra.failures.len() as u32 - 1));
+        self.step_with(Code::Fail, 0, None, self.extra.failures.len() as u32 - 1);
     }
 
     #[inline]
@@ -620,6 +806,7 @@ impl<'c> Lower<'c> {
             Kind::Float(float) => self.push_constant(Value::Float(float)),
             Kind::Boolean(boolean) => self.push_constant(Value::Boolean(boolean)),
             Kind::Text(text) => self.push_constant(self.lexer.source.unescaped(text).into()),
+            // An assignment to more than a name: the name is a string then.
             Kind::Write(name) => self.push_constant(self.lexer.name(name).to_string().into()),
             Kind::Slot(slot) => self.slot(slot),
             Kind::Read(name) => self.read(name)?,
@@ -633,52 +820,53 @@ impl<'c> Lower<'c> {
                         Piece::Slot(slot) => self.slot(slot),
                     }
                 });
-                self.work(Shape::Join, pieces)?;
+                self.work_many(Code::Join, Builtin::Text, pieces)?;
             }
             Kind::Tuple => {
                 self.lists += 1;
                 self.setup.deep |= self.lists > self.compiler.max_nesting;
-                self.work(Shape::Tuple, given as usize)?;
+                self.work_many(Code::Tuple, Builtin::If, given as usize)?;
             }
             Kind::Unary(operator) => {
                 takes(1)?;
-                self.work(Shape::Unary(operator), 1)?;
+                let code = if operator == Unary::Neg { Code::Neg } else { Code::Not };
+                self.work(code, Builtin::If, 1)?;
             }
             Kind::Binary(operator) => {
                 takes(2)?;
-                self.work(Shape::Binary(operator), 2)?;
+                self.work(operator.into(), Builtin::If, 2)?;
             }
             Kind::Call(name) => {
                 takes(1)?;
                 let list = tree.argument_list(at).map(|list| tree[list].count as usize);
                 match (self.compiler.builtin(self.lexer.name(name)), list) {
-                    (Some(function), Some(arguments)) => self.work(Shape::CallMany(function), arguments)?,
-                    (Some(function), None) => self.work(Shape::Call(function), 1)?,
+                    (Some(function), Some(arguments)) => self.work_many(Code::CallMany, function, arguments)?,
+                    (Some(function), None) => {
+                        self.work(if function.makes() { Code::Make } else { Code::Call }, function, 1)?;
+                    }
                     (None, list) => {
                         if let Some(arguments) = list {
-                            self.work(Shape::Tuple, arguments)?;
+                            self.work_many(Code::Tuple, Builtin::If, arguments)?;
                         }
-                        self.setup.deep = true;
-                        let late = self.late(name);
-                        self.work(Shape::Late(late), 1)?;
+                        self.extra.late.push(self.lexer.name(name).into());
+                        self.call_other(Code::Late, self.extra.late.len());
                     }
                 }
             }
             Kind::Custom(function) => {
                 takes(1)?;
-                self.setup.deep = true;
                 self.extra.functions.push(self.compiler.functions[function as usize].clone());
-                self.work(Shape::Custom(self.extra.functions.len() as u32 - 1), 1)?;
+                self.call_other(Code::Custom, self.extra.functions.len());
             }
             // Both values are there, or were as good as there.
-            Kind::If => self.work(Shape::CallMany(Builtin::If), 3)?,
+            Kind::If => self.work_many(Code::CallMany, Builtin::If, 3)?,
             Kind::Index => {
                 takes(2)?;
                 let (mut list, mut indexes) = (at, 0);
                 while let (Kind::Index, Some(inner)) = (tree[list].kind, tree.first(list)) {
                     (list, indexes) = (inner, indexes + 1);
                 }
-                self.work(Shape::Index, indexes + 1)?;
+                self.work_many(Code::Index, Builtin::If, indexes + 1)?;
             }
             Kind::Assign(_) if self.compiler.read_only => return Err(Error::ReadOnly),
             Kind::Assign(operator) => self.assign(tree, at, operator, takes(2))?,
@@ -686,75 +874,101 @@ impl<'c> Lower<'c> {
         Ok(())
     }
 
+    /// Call a function that is not the language's: number `count` of its kind, from one.
+    fn call_other(&mut self, code: Code, count: usize) {
+        self.setup.deep = true;
+        let argument = self.operand();
+        self.step_with(code, self.next(), Some(argument), count as u32 - 1);
+        self.push_register();
+    }
+
     fn read(&mut self, name: Name) -> Result<(), Error> {
         let name = self.lexer.name(name);
-        if self.is_assigned(name) {
-            let variable = self.variable(name);
-            self.check_given(variable)?;
-            self.result(Work::Load(variable));
+        if let Some(variable) = self.assigned.get(name) {
+            self.load(variable)?;
+            self.items.push(Item::Variable(variable));
         } else if let Some(slot) = self.slot_of(name) {
             self.slot(slot);
         } else {
             self.setup.deep = true;
-            self.extra.late.push(Late { name: name.into() });
-            self.result(Work::Read(self.extra.late.len() as u32 - 1));
+            self.extra.late.push(name.into());
+            self.step_with(Code::Read, self.next(), None, self.extra.late.len() as u32 - 1);
+            self.push_register();
         }
         Ok(())
-    }
-
-    fn late(&mut self, name: Name) -> u32 {
-        self.extra.late.push(Late { name: self.lexer.name(name).into() });
-        self.extra.late.len() as u32 - 1
     }
 
     fn assign(&mut self, tree: &Tree, at: u32, operator: Option<Binary>, takes: Result<(), Error>) -> Result<(), Error> {
         takes?;
+        // The last two items are the name and the value. What waits below them was read before this.
         let name = tree.first(at).and_then(|target| self.target(tree[target].kind));
-        let variable = name.map(|name| self.variable(name));
-        if let (Some(variable), Some(_)) = (variable, operator) {
-            self.check_given(variable)?;
-        }
-        let value = self.operand();
-        let step = match variable {
-            Some(variable) => {
-                self.pop();
-                self.variables[variable as usize].given = true;
-                Step::Assign(operator, variable, value)
-            }
-            None => Step::AssignNamed(operator, self.operand(), value),
+        let Some(variable) = name.and_then(|name| self.assigned.get(name)) else {
+            self.keep_all(2);
+            let (value, name) = (self.many(1), self.many(1));
+            let [value, name] = [value, name].map(|at| self.operands[at as usize]);
+            self.operands.truncate(self.operands.len() - 2);
+            self.extra.named.push(Named { operator, name, value });
+            self.step_with(Code::AssignNamed, self.next(), None, self.extra.named.len() as u32 - 1);
+            self.registers = self.registers.max(self.next() + 1);
+            self.push_constant(Value::Empty);
+            return Ok(());
         };
-        self.step(step);
+        self.keep(2, |waits| waits == variable);
+        self.read_slot(variable);
+        if operator.is_some() {
+            self.load(variable)?;
+        }
+        let mut value = self.operand();
+        if let Some(operator) = operator {
+            self.step(operator.into(), self.next(), Some(variable), Some(value));
+            self.registers = self.registers.max(self.next() + 1);
+            value = self.next();
+        }
+        self.pop();
+        self.step(Code::Assign, variable, Some(value), None);
+        self.set_certain(variable);
         self.push_constant(Value::Empty);
         Ok(())
     }
 
-    /// Whether anything can have given a variable a value by now. There are no loops, so what comes later
-    /// cannot have.
-    fn check_given(&self, variable: u32) -> Result<(), Error> {
-        let variable = &self.variables[variable as usize];
-        match variable.given || !self.compiler.strict {
-            true => Ok(()),
-            false => Err(unknown(&variable.name)),
-        }
-    }
-
     fn slot(&mut self, slot: u32) {
-        self.slots.push(slot);
-        self.push(Item::Slot(slot));
-    }
-
-    fn end(&mut self) -> End {
-        let result = self.operand();
-        match (result, self.steps.last()) {
-            (Operand::Register(result), Some(Step::Work(work, to))) if *to == result && self.joined != self.steps.len() => {
-                let work = *work;
-                self.steps.pop();
-                // The place of the step stays, as that of the end.
-                End::Last(work)
-            }
-            _ => End::Value(result),
+        self.needs = self.needs.max(slot + 1);
+        // One that is read often is loaded once.
+        let known = self.inputs.iter().take(2 * LOADED).find(|input| input.slot == slot && input.to >= INPUT);
+        if let Some(input) = known {
+            self.items.push(Item::Slot(input.to - INPUT));
+        } else if self.branched && self.slots as usize >= LOADED {
+            self.step_with(Code::Slot, self.next(), None, slot);
+            self.push_register();
+        } else {
+            self.inputs.push(Input { slot, to: INPUT + self.slots });
+            self.items.push(Item::Slot(self.slots));
+            self.slots += 1;
         }
     }
+}
+
+/// The constants as an evaluation wants them. The first `loaded` of them have the registers from `first` on.
+fn ready(cells: Vec<Cell>, first: u32, loaded: usize) -> Constants {
+    if first as usize + loaded > FEW || cells.len() > loaded {
+        return Constants::Many(cells.into(), loaded);
+    }
+    let mut registers = Few::new();
+    cells.into_iter().zip(first..).for_each(|(cell, to)| registers.set(to, cell));
+    Constants::Few(registers)
+}
+
+/// The cells of some constants, and those of them that are strings and lists.
+fn split(values: Vec<Value<'static>>) -> (Vec<Cell>, Box<[Value<'static>]>) {
+    let mut texts = Vec::new();
+    let cells = values.into_iter().map(|value| {
+        let cell = Cell::of(&value, Tag::Constant, texts.len());
+        if cell.tag == Tag::Constant {
+            texts.push(value);
+        }
+        cell
+    });
+    (cells.collect(), texts.into())
 }
 
 #[inline]
