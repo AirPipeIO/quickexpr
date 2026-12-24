@@ -119,6 +119,8 @@ fn first_piece(with: &str, closed: bool) -> (Piece<'_>, &str) {
 
 /// Text that is written up to a limit.
 struct Output {
+    /// How long it will be, about.
+    about: usize,
     text: String,
     count: usize,
     room: Room,
@@ -132,6 +134,9 @@ impl Output {
         if self.count > self.room.left {
             return Err(Error::TooLarge(self.room.max));
         }
+        if self.text.capacity() == 0 {
+            self.text.reserve(self.about.max(text.len()));
+        }
         self.text.push_str(text);
         Ok(())
     }
@@ -140,7 +145,7 @@ impl Output {
 /// The text with every match replaced and the bytes to count for it, or `None` if nothing matches.
 /// It is what `Regex::replace_all` gives, within the room there is.
 fn replace_all(regex: &Regex, text: &str, with: &str, room: Room) -> Result<Option<(String, usize)>, Error> {
-    let mut out = Output { text: String::new(), count: 0, room };
+    let mut out = Output { about: text.len().min(room.left), text: String::new(), count: 0, room };
     // Where the last match ended.
     let mut end = None;
     if !with.contains('$') {

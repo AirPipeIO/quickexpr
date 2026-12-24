@@ -77,8 +77,8 @@ pub(crate) struct Frame<'a, 'h> {
 impl<'a, 'h> Frame<'a, 'h> {
     pub(crate) fn new(program: &'a Program, slots: &'a [Value<'a>], host: &'h mut dyn Host<'a>) -> Self {
         let Setup { max_built, max_held, .. } = program.setup;
-        let (kept, others, keeps) = (Kept::new(), Vec::new(), host.keeps());
-        Self { program, slots, kept, others, built: 0, room: max_built.min(max_held), given: 0, stored: 0, host, keeps }
+        let keeps = host.keeps();
+        Self { program, slots, kept: Kept::new(), others: Vec::new(), built: 0, room: max_built.min(max_held), given: 0, stored: 0, host, keeps }
     }
 
     fn values(&self) -> Values<'_, 'a> {
@@ -183,7 +183,8 @@ impl<'a, 'h> Frame<'a, 'h> {
         let extra = || program.extra();
         let value = match step.code {
             Code::Copy => self.take(a)?,
-            Code::Call | Code::Make => {
+            Code::Make => self.make(step.function.kind(), a)?,
+            Code::Call => {
                 let argument = self.take(a)?;
                 self.call(step.function.kind(), argument)?
             }
@@ -454,6 +455,26 @@ impl<'a, 'h> Frame<'a, 'h> {
             // The rest take one value, or not this many: give them the list itself.
             (function, _) => {
                 let argument = self.tuple(many, registers)?;
+                self.call(function, argument)
+            }
+        }
+    }
+
+    /// Call a function that makes a string.
+    fn make(&mut self, function: Kind, argument: Cell) -> Result<Value<'a>, Error> {
+        let mut spare = spare();
+        let size = |this: &Self, spare| this.values().get(argument, spare).as_str().map(str::len);
+        match function {
+            Kind::Lowercase => {
+                self.charge(size(self, &mut spare)?)?;
+                Ok(self.values().get(argument, &mut spare).as_str()?.to_lowercase().into())
+            }
+            Kind::Uppercase => {
+                self.charge(size(self, &mut spare)?)?;
+                Ok(self.values().get(argument, &mut spare).as_str()?.to_uppercase().into())
+            }
+            function => {
+                let argument = self.take(argument)?;
                 self.call(function, argument)
             }
         }

@@ -664,12 +664,33 @@ impl<'c> Lower<'c> {
         }
         let b = if n == 2 { Some(self.operand()) } else { None };
         let a = self.operand();
+        if let (Code::Eq | Code::Ne, Some(b)) = (code, b) {
+            if self.is_case(code, a, b) {
+                return Ok(());
+            }
+        }
         self.step(code, self.next(), Some(a), b);
         if let Some(step) = self.steps.last_mut() {
             step.function = function;
         }
         self.push_register();
         Ok(())
+    }
+
+    /// Let the last step compare, if it is the one that puts a text into lower or upper case for it.
+    fn is_case(&mut self, code: Code, a: u32, b: u32) -> bool {
+        let (here, to) = (self.steps.len(), self.next());
+        // An error of that step has another place than one of this.
+        let Some(last) = self.steps.last_mut().filter(|_| self.joined != here && !self.compiler.locate_errors) else { return false };
+        let other = if last.to == a { b } else { a };
+        let is_case = last.code == Code::Make && matches!(last.function, Builtin::Lowercase | Builtin::Uppercase);
+        if !is_case || (last.to != a && last.to != b) || other == last.to {
+            return false;
+        }
+        (last.code, last.b) = (if code == Code::Eq { Code::CaseIs } else { Code::CaseIsNot }, other);
+        last.to = to;
+        self.push_register();
+        true
     }
 
     /// The same for one that works on any number of them.
