@@ -10,7 +10,7 @@ use crate::tree::{Kind, Tree};
 impl Compiler<'_> {
     /// Put what the settings ask for into the tree.
     pub(crate) fn apply(&self, tree: &mut Tree, lexer: &Lexer<'_>) {
-        if self.functions.is_empty() && !self.float_division && !self.short_circuit {
+        if self.functions.is_empty() && !self.float_division && !self.short_circuit && !self.decimal {
             return;
         }
         for at in 0..tree.nodes.len() as u32 {
@@ -27,8 +27,7 @@ impl Compiler<'_> {
                         tree.set_kids(at, &[target, both]);
                         Kind::Assign(None)
                     }
-                    (Binary::FloatDiv, _) => Kind::Assign(Some(Binary::FloatDiv)),
-                    _ => continue,
+                    (operator, _) => Kind::Assign(Some(operator)),
                 },
                 Kind::Call(name) => match self.functions.iter().rposition(|f| f.name() == lexer.name(name)) {
                     Some(function) => Kind::Custom(function as u32),
@@ -47,11 +46,16 @@ impl Compiler<'_> {
     }
 
     fn operator(&self, operator: Binary) -> Binary {
-        match operator {
+        let operator = match operator {
             Binary::Div if self.float_division => Binary::FloatDiv,
             Binary::And if self.short_circuit => Binary::AndThen,
             Binary::Or if self.short_circuit => Binary::OrElse,
             operator => operator,
+        };
+        if self.decimal {
+            operator.decimal()
+        } else {
+            operator
         }
     }
 
@@ -66,6 +70,8 @@ impl Compiler<'_> {
         Some(match function {
             Builtin::Min if self.integer_min_max => Builtin::IntegerMin,
             Builtin::Max if self.integer_min_max => Builtin::IntegerMax,
+            Builtin::Len if self.characters => Builtin::LenOfCharacters,
+            Builtin::Substring if self.characters => Builtin::SubstringOfCharacters,
             function => function,
         })
     }

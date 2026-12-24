@@ -38,6 +38,13 @@ pub(crate) enum Code {
     FloatDiv,
     AndThen,
     OrElse,
+    DecimalAdd,
+    DecimalSub,
+    DecimalMul,
+    DecimalDiv,
+    DecimalRem,
+    DecimalPow,
+    DecimalFloatDiv,
     /// Work on `a`.
     Neg,
     Not,
@@ -98,7 +105,7 @@ pub(crate) enum Code {
 }
 
 /// The operators, in the order of the codes.
-const OPERATORS: [(Code, Binary); 17] = [
+const OPERATORS: [(Code, Binary); 24] = [
     (Code::Add, Binary::Add),
     (Code::Sub, Binary::Sub),
     (Code::Mul, Binary::Mul),
@@ -116,6 +123,13 @@ const OPERATORS: [(Code, Binary); 17] = [
     (Code::FloatDiv, Binary::FloatDiv),
     (Code::AndThen, Binary::AndThen),
     (Code::OrElse, Binary::OrElse),
+    (Code::DecimalAdd, Binary::DecimalAdd),
+    (Code::DecimalSub, Binary::DecimalSub),
+    (Code::DecimalMul, Binary::DecimalMul),
+    (Code::DecimalDiv, Binary::DecimalDiv),
+    (Code::DecimalRem, Binary::DecimalRem),
+    (Code::DecimalPow, Binary::DecimalPow),
+    (Code::DecimalFloatDiv, Binary::DecimalFloatDiv),
 ];
 
 const _: () = {
@@ -132,9 +146,14 @@ impl From<Binary> for Code {
     }
 }
 
+/// The operator of a code by its number.
+pub(crate) fn operator(code: u16) -> Option<Binary> {
+    OPERATORS.get(code as usize).map(|(_, operator)| *operator)
+}
+
 impl Code {
     pub(crate) fn operator(self) -> Option<Binary> {
-        OPERATORS.get(self as usize).map(|(_, operator)| *operator)
+        operator(self as u16)
     }
 
     /// Whether it always makes a string or a list, or asks the host.
@@ -204,6 +223,8 @@ pub(crate) struct Setup {
     pub max_nesting: usize,
     /// Whether an assignment may change the type of a variable.
     pub untyped: bool,
+    /// Whether `+` joins a string with any other value.
+    pub joins: bool,
     /// Whether the expression has enough lists, or gets values from others that may have them, to put more
     /// than `max_nesting` inside each other.
     pub deep: bool,
@@ -244,11 +265,12 @@ pub(crate) enum Constants {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Program {
-    /// What it was compiled from: the text, where the slots are in it, and whether square brackets are more
-    /// than parts of names.
+    /// What it was compiled from: the text, where the slots are in it, whether square brackets are more than parts of
+    /// names, and whether `1_000` is a number.
     pub text: Box<str>,
     pub slots: Box<[(u32, u32)]>,
     pub square: bool,
+    pub rust_numbers: bool,
     pub steps: Box<[Step]>,
     /// The register of the result.
     pub end: u32,
@@ -307,7 +329,13 @@ impl Program {
     }
 
     pub(crate) fn identifiers(&self) -> Vec<Identifier> {
-        let compiler = Compiler { max_operators: usize::MAX, max_code_len: usize::MAX, square_brackets: self.square, ..Compiler::new() };
+        let compiler = Compiler {
+            max_operators: usize::MAX,
+            max_code_len: usize::MAX,
+            square_brackets: self.square,
+            rust_numbers: self.rust_numbers,
+            ..Compiler::new()
+        };
         // The text was compiled, so there is no mistake in it.
         identifiers(&compiler, Source { text: &self.text, slots: &self.slots }).unwrap_or_default()
     }

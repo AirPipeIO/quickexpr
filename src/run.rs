@@ -6,6 +6,7 @@
 
 use crate::builtin::Kind;
 use crate::cell::{self, Cell, Few, Registers, Tag, View};
+use crate::decimal;
 use crate::error::{Error, Expected};
 use crate::floats::Floats;
 use crate::frame::{Frame, Host, Nobody};
@@ -37,6 +38,13 @@ macro_rules! numbers {
             Code::FloatDiv => cell::binary(Binary::FloatDiv, $a, $b),
             Code::AndThen => cell::binary(Binary::AndThen, $a, $b),
             Code::OrElse => cell::binary(Binary::OrElse, $a, $b),
+            Code::DecimalAdd => decimal::cells(Binary::DecimalAdd, $a, $b),
+            Code::DecimalSub => decimal::cells(Binary::DecimalSub, $a, $b),
+            Code::DecimalMul => decimal::cells(Binary::DecimalMul, $a, $b),
+            Code::DecimalDiv => decimal::cells(Binary::DecimalDiv, $a, $b),
+            Code::DecimalRem => decimal::cells(Binary::DecimalRem, $a, $b),
+            Code::DecimalPow => decimal::cells(Binary::DecimalPow, $a, $b),
+            Code::DecimalFloatDiv => decimal::cells(Binary::DecimalFloatDiv, $a, $b),
             Code::Neg => cell::unary(Unary::Neg, $a),
             Code::Not => cell::unary(Unary::Not, $a),
             Code::Copy if $a.tag != Tag::Kept => Some($a),
@@ -315,12 +323,13 @@ pub(crate) fn easy(program: &Program, step: Step, a: Cell, b: Cell, values: Valu
     if step.code.makes() {
         return Ok(None);
     }
-    if let Some(operator) = step.code.operator() {
+    if let Some(operator) = step.code.operator().map(Binary::plain) {
         let (l, r) = (values.get(a, first), values.get(b, second));
         return match (operator, l, r) {
             (Binary::Eq, ..) => Ok(Some(Cell::boolean(values.same(a, b)))),
             (Binary::Ne, ..) => Ok(Some(Cell::boolean(!values.same(a, b)))),
             (Binary::Add, Value::String(_), Value::String(_)) => Ok(None),
+            (Binary::Add, Value::String(_), _) | (Binary::Add, _, Value::String(_)) if program.setup.joins => Ok(None),
             _ => compare(operator, l, r).map(|yes| Some(Cell::boolean(yes))).ok_or_else(|| refused(operator, l, r)),
         };
     }
@@ -336,7 +345,8 @@ pub(crate) fn easy(program: &Program, step: Step, a: Cell, b: Cell, values: Valu
             (Kind::Abs, Value::Int(v)) => Cell::int(v.wrapping_abs()),
             (Kind::BitNot, v) => Cell::int(!v.as_int()?),
             (Kind::Len, Value::String(s)) => Cell::int(s.len() as i64),
-            (Kind::Len, Value::Tuple(t)) => Cell::int(t.len() as i64),
+            (Kind::LenOfCharacters, Value::String(s)) => Cell::int(s.chars().count() as i64),
+            (Kind::Len | Kind::LenOfCharacters, Value::Tuple(t)) => Cell::int(t.len() as i64),
             _ => return Ok(None),
         },
         #[cfg(feature = "regex")]

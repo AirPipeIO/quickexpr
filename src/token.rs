@@ -27,6 +27,44 @@ pub(crate) enum Binary {
     /// `&&` and `||` that look at their right only if the left does not decide.
     AndThen,
     OrElse,
+    /// Arithmetic on floats as on decimal numbers.
+    DecimalAdd,
+    DecimalSub,
+    DecimalMul,
+    DecimalDiv,
+    DecimalRem,
+    DecimalPow,
+    DecimalFloatDiv,
+}
+
+impl Binary {
+    /// The operator without what a setting changes about how it calculates.
+    pub(crate) fn plain(self) -> Self {
+        match self {
+            Binary::DecimalAdd => Binary::Add,
+            Binary::DecimalSub => Binary::Sub,
+            Binary::DecimalMul => Binary::Mul,
+            Binary::DecimalDiv => Binary::Div,
+            Binary::DecimalRem => Binary::Rem,
+            Binary::DecimalPow => Binary::Pow,
+            Binary::DecimalFloatDiv => Binary::FloatDiv,
+            operator => operator,
+        }
+    }
+
+    /// The same operator for decimal numbers.
+    pub(crate) fn decimal(self) -> Self {
+        match self {
+            Binary::Add => Binary::DecimalAdd,
+            Binary::Sub => Binary::DecimalSub,
+            Binary::Mul => Binary::DecimalMul,
+            Binary::Div => Binary::DecimalDiv,
+            Binary::Rem => Binary::DecimalRem,
+            Binary::Pow => Binary::DecimalPow,
+            Binary::FloatDiv => Binary::DecimalFloatDiv,
+            operator => operator,
+        }
+    }
 }
 
 /// A name in the text: where it is, in bytes. One that a comment interrupts is put together in
@@ -208,6 +246,7 @@ pub(crate) struct Lexer<'t> {
     pub start: usize,
     pub end: usize,
     square: bool,
+    rust_numbers: bool,
     operators: Limit,
     code: Limit,
 }
@@ -246,6 +285,7 @@ impl<'t> Lexer<'t> {
             start: 0,
             end: 0,
             square: compiler.square_brackets,
+            rust_numbers: compiler.rust_numbers,
             operators: Limit::new(compiler.max_operators),
             code: Limit::new(compiler.max_code_len),
         };
@@ -630,6 +670,11 @@ impl<'t> Lexer<'t> {
         if let Ok(float) = word.parse() {
             return Ok(Token::Float(float));
         }
+        if self.rust_numbers {
+            if let Some(number) = rust_number(word) {
+                return Ok(number);
+            }
+        }
         // `1e-3` is a word, an operator and a word.
         if matches!(word.as_bytes().last(), Some(b'e' | b'E')) {
             if let Some(float) = self.exponent(name)? {
@@ -651,7 +696,10 @@ impl<'t> Lexer<'t> {
             if self.joins()?.is_some_and(|byte| self.class(byte) == Class::Word) {
                 self.start = self.at;
                 let exponent = self.name_here()?;
-                let number = format!("{}{}{}", self.name(name), sign as char, self.name(exponent));
+                let mut number = format!("{}{}{}", self.name(name), sign as char, self.name(exponent));
+                if self.rust_numbers {
+                    number.retain(|c| c != '_');
+                }
                 if let Ok(float) = number.parse() {
                     self.start = start;
                     return Ok(Some(float));
@@ -681,5 +729,21 @@ impl<'t> Lexer<'t> {
                 Err(found) => return (found, self.span()),
             }
         }
+    }
+}
+
+/// A number as Rust writes it: `1_000`, `0b101`, `0o17`, `0xff_ff`.
+fn rust_number(word: &str) -> Option<Token> {
+    let (digits, radix) = match word.as_bytes() {
+        [b'0', b'b', ..] => (&word[2..], 2),
+        [b'0', b'o', ..] => (&word[2..], 8),
+        [b'0', b'x', ..] => (&word[2..], 16),
+        _ => (word, 10),
+    };
+    let digits: String = digits.chars().filter(|c| *c != '_').collect();
+    match i64::from_str_radix(&digits, radix) {
+        Ok(int) => Some(Token::Int(int)),
+        Err(_) if radix == 10 => digits.parse().ok().map(Token::Float),
+        Err(_) => None,
     }
 }

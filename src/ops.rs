@@ -54,7 +54,7 @@ pub(crate) fn refused(operator: Binary, l: &Value<'_>, r: &Value<'_>) -> Error {
         (Value::Int(left), Value::Int(right)) => Error::Arithmetic { operator: sign, left: *left, right: *right },
         _ => wrong(Expected::Number, is_number, l, r),
     };
-    match operator {
+    match operator.plain() {
         Binary::Add if !(is_number(l) && is_number(r)) => not_added(l, r),
         Binary::Add => arithmetic('+'),
         Binary::Sub => arithmetic('-'),
@@ -161,12 +161,24 @@ pub(crate) fn contains_any(list: &Value<'_>, values: &Value<'_>) -> Result<bool,
     Ok(found)
 }
 
-/// The bytes a substring covers. The caller still has to check that they cut no character.
-pub(crate) fn substring(text: &Value<'_>, start: &Value<'_>, end: Option<&Value<'_>>) -> Result<std::ops::Range<usize>, Error> {
+/// The bytes a substring covers, by its first byte and the one after its last, or by those characters. The caller still
+/// has to check that they cut no character.
+pub(crate) fn substring(
+    text: &Value<'_>,
+    start: &Value<'_>,
+    end: Option<&Value<'_>>,
+    characters: bool,
+) -> Result<std::ops::Range<usize>, Error> {
     let index = |v: &Value<'_>| usize::try_from(v.as_int()?).map_err(|_| Error::OutOfBounds);
     let text = text.as_str()?;
-    let start = index(start)?;
-    let end = end.map_or(Ok(text.len()), index)?;
+    let (start, end) = (index(start)?, end.map(index).transpose()?);
+    if !characters {
+        return Ok(start..end.unwrap_or(text.len()));
+    }
+    // The end of the text is a place too.
+    let places = || text.char_indices().map(|(at, _)| at).chain([text.len()]);
+    let start = places().nth(start).ok_or(Error::OutOfBounds)?;
+    let end = end.map_or(Some(text.len()), |end| places().nth(end)).ok_or(Error::OutOfBounds)?;
     Ok(start..end)
 }
 

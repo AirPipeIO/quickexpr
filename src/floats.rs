@@ -6,7 +6,9 @@
 
 use crate::builtin::{Builtin, Kind};
 use crate::cell::{power, Cell, Tag};
-use crate::program::{Code, Input, Program};
+use crate::decimal;
+use crate::program::{operator, Code, Input, Program};
+use crate::token::Binary;
 
 /// As many registers as this are kept on the stack.
 const FEW: usize = 16;
@@ -61,6 +63,8 @@ enum Work {
     DivLast,
     Rem,
     Pow,
+    /// The operator with the number `no`.
+    Decimal,
     Neg,
     Eq,
     Ne,
@@ -175,6 +179,15 @@ impl Floats {
                 Code::Rem => (arithmetic().map(|()| (Work::Rem, a, b))?, Float),
                 Code::FloatDiv => (numbers().map(|()| ordered(Work::Div, Work::LastDiv, Work::DivLast))?, Float),
                 Code::Pow => (numbers().map(|()| (Work::Pow, a, b))?, Float),
+                code if code.operator().is_some_and(|operator| operator != operator.plain()) => {
+                    match code {
+                        Code::DecimalPow | Code::DecimalFloatDiv => numbers()?,
+                        _ => arithmetic()?,
+                    }
+                    types[to] = Float;
+                    steps.push(Step { no: code as u16, ..add(Work::Decimal, a, b) });
+                    continue;
+                }
                 // Values of two types are never equal, which is not worth a step here.
                 Code::Eq | Code::Ne => {
                     both(Float).or_else(|| both(Boolean)).or_else(|| both(Int))?;
@@ -315,6 +328,7 @@ impl Floats {
                 Work::DivLast => a / last,
                 Work::Rem => a % b,
                 Work::Pow => power(a, b),
+                Work::Decimal => decimal::floats(operator(step.no).unwrap_or(Binary::DecimalAdd), a, b),
                 Work::Neg => -a,
                 Work::Eq => yes(a == b),
                 Work::Ne => yes(a != b),
