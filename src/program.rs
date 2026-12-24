@@ -6,12 +6,14 @@
 //! and the constants. The last two are filled before the first step.
 
 use crate::builtin::Builtin;
-use crate::cell::{Cell, Few};
+use crate::cell::{Cell, Few, Registers};
+use crate::floats::Floats;
 use crate::error::{Error, Span};
 use crate::function::Function;
 use crate::token::Binary;
 use crate::value::Value;
 use crate::MAX_NESTING;
+use std::sync::OnceLock;
 
 /// What a step does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -253,6 +255,9 @@ pub(crate) struct Program {
     pub registers: usize,
     pub setup: Setup,
     pub extra: Option<Box<Extra>>,
+    /// The same for slots that are all floats, made when it is first needed. `None` if there is something
+    /// in it that floats cannot do.
+    pub floats: OnceLock<Option<Box<Floats>>>,
 }
 
 impl Setup {
@@ -273,6 +278,16 @@ impl Program {
     pub(crate) fn many(&self, step: Step) -> &[u32] {
         let n = if step.code == Code::Replace { 3 } else { step.b as usize };
         &self.operands[step.a as usize..][..n]
+    }
+
+    /// The constants that have registers, and those.
+    pub(crate) fn loaded(&self) -> impl Iterator<Item = (usize, Cell)> + '_ {
+        let (few, many) = match &self.constants {
+            Constants::Few(few) => (Some(few), &[][..]),
+            Constants::Many(all, loaded) => (None, &all[..*loaded]),
+        };
+        let few = few.into_iter().flat_map(|few| (self.written..self.registers).map(|at| (at, few.get(at as u32))));
+        few.chain((self.registers - many.len()..).zip(many.iter().copied()))
     }
 
     /// The slots that are read, in the order they are.

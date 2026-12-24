@@ -11,6 +11,7 @@ use crate::tree::{parse, Kind, Tree, Unary};
 use crate::value::Value;
 use crate::{Compiler, Part};
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 /// The registers of slots and constants come after those that the steps write, whose number is known at the
 /// end. Until then they are numbers from these on. There are fewer steps than that: a tree has one node for
@@ -240,6 +241,7 @@ impl<'c> Lower<'c> {
             registers: constant as usize + self.loaded,
             setup: self.setup,
             extra: if self.extra.is_empty() { None } else { Some(Box::new(self.extra)) },
+            floats: OnceLock::new(),
         }
     }
 
@@ -767,6 +769,7 @@ impl<'c> Lower<'c> {
                 registers: 1 + n,
                 setup: self.setup,
                 extra: None,
+                floats: OnceLock::new(),
             })?
         };
         self.push_constant(value);

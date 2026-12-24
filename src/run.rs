@@ -7,6 +7,7 @@
 use crate::builtin::Kind;
 use crate::cell::{self, Cell, Few, Registers, Tag, View};
 use crate::error::{Error, Expected};
+use crate::floats::Floats;
 use crate::frame::{Frame, Host, Nobody};
 use crate::ops::{case_is, compare, contains, contains_any, refused, Extreme};
 use crate::program::{Code, Constants, Input, Program, Step};
@@ -98,6 +99,21 @@ impl Program {
         self.run(slots)?.as_bool()
     }
 
+    /// Evaluate with slots that are all floats, to a number.
+    #[inline]
+    pub(crate) fn run_floats(&self, slots: &[f64]) -> Result<f64, Error> {
+        match self.floats.get_or_init(|| Floats::new(self).map(Box::new)) {
+            Some(floats) if slots.len() >= self.needs => Ok(floats.run(slots)),
+            _ => self.run_floats_as_values(slots),
+        }
+    }
+
+    #[inline(never)]
+    fn run_floats_as_values(&self, slots: &[f64]) -> Result<f64, Error> {
+        let slots: Vec<_> = slots.iter().map(|slot| Value::Float(*slot)).collect();
+        self.run(&slots)?.as_number()
+    }
+
     /// Evaluate with a host.
     pub(crate) fn run_with<'a>(&'a self, slots: &'a [Value<'a>], host: &mut dyn Host<'a>) -> Result<Value<'a>, Error> {
         if slots.len() < self.needs {
@@ -166,18 +182,8 @@ impl Program {
 
     /// Fill the registers of the constants.
     pub(crate) fn start_constants(&self, registers: &mut View<'_>) {
-        match &self.constants {
-            Constants::Few(few) => (self.written..self.registers).for_each(|at| {
-                let cell = few.get(at as u32);
-                if cell.tag != Tag::Unset {
-                    registers.set(at as u32, cell);
-                }
-            }),
-            Constants::Many(all, loaded) => {
-                for (cell, to) in all[..*loaded].iter().zip((self.registers - loaded) as u32..) {
-                    registers.set(to, *cell);
-                }
-            }
+        for (at, cell) in self.loaded() {
+            registers.set(at as u32, cell);
         }
     }
 

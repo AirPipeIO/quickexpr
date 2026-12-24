@@ -110,6 +110,34 @@ impl Cell {
     }
 }
 
+/// What `x.powf(y)` gives, in a third of the time for a square.
+#[inline(always)]
+pub(crate) fn power(x: f64, y: f64) -> f64 {
+    if y == 2.0 {
+        return square(x).unwrap_or_else(|| x.powf(y));
+    }
+    x.powf(y)
+}
+
+/// The square, if it is certain that `powf` gives the same. A product is the float next to the exact square,
+/// and `powf` is a few hundredths of a step further off at most. So the two can only differ where the exact
+/// square is about halfway between two floats.
+#[inline]
+fn square(x: f64) -> Option<f64> {
+    let square = x * x;
+    // Where nothing below overflows or is lost.
+    if !(1e-140..1e140).contains(&square) {
+        return None;
+    }
+    // What the product left out, exactly: the square of `high + low`, less the product.
+    let high = f64::from_bits(x.to_bits() & !((1 << 27) - 1));
+    let low = x - high;
+    let left_out = ((high * high - square) + 2.0 * high * low) + low * low;
+    // The step from the product to the next float.
+    let step = f64::from_bits(square.to_bits() & (0x7ff << 52)) * f64::EPSILON;
+    (left_out.abs() < 0.4 * step).then_some(square)
+}
+
 /// An operator on two numbers. Two integers give an integer, unless it does not fit.
 #[inline(always)]
 fn arithmetic(l: Cell, r: Cell, ints: impl Fn(i64, i64) -> Option<i64>, floats: impl Fn(f64, f64) -> f64) -> Option<Cell> {
@@ -163,7 +191,7 @@ pub(crate) fn binary(operator: Binary, l: Cell, r: Cell) -> Option<Cell> {
         Binary::Div => arithmetic(l, r, i64::checked_div, |l, r| l / r),
         Binary::Rem => arithmetic(l, r, i64::checked_rem, |l, r| l % r),
         Binary::FloatDiv => numbers(l, r, |l, r| l / r),
-        Binary::Pow => numbers(l, r, f64::powf),
+        Binary::Pow => numbers(l, r, power),
         Binary::Eq => equal(l, r).map(Cell::boolean),
         Binary::Ne => equal(l, r).map(|equal| Cell::boolean(!equal)),
         Binary::Gt => compare(l, r, |l, r| l > r, |l, r| l > r),
