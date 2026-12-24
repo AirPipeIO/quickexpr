@@ -41,6 +41,43 @@ jobs:
       - run: cargo run --release --example editor
       - run: cargo run --release --example template
       - run: cargo run --release --example limits
+      - run: cargo run --release --example calculator -- "2 + 3"
+
+  # 32 bits, and the other order of bytes.
+  other-machines:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: i686-unknown-linux-gnu
+            packages: gcc-multilib
+          # It is emulated, so the random tests take fewer cases.
+          - target: s390x-unknown-linux-gnu
+            packages: gcc-s390x-linux-gnu qemu-user
+            times: 0.05
+    runs-on: ubuntu-latest
+    env:
+      TIMES: ${{ matrix.times || 1 }}
+      CARGO_TARGET_S390X_UNKNOWN_LINUX_GNU_LINKER: s390x-linux-gnu-gcc
+      CARGO_TARGET_S390X_UNKNOWN_LINUX_GNU_RUNNER: qemu-s390x -L /usr/s390x-linux-gnu
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install --yes ${{ matrix.packages }}
+      - run: rustup update stable --no-self-update && rustup default stable && rustup target add ${{ matrix.target }}
+      - run: cargo test --release --all-features --no-fail-fast --target ${{ matrix.target }}
+
+  # A minute for each target, every week and before a release. What a longer run finds becomes a test.
+  fuzz:
+    if: github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install nightly --profile minimal --no-self-update && cargo install cargo-fuzz --locked
+      - run: for target in $(cargo +nightly fuzz list); do cargo +nightly fuzz run $target -- -max_total_time=60 -dict=fuzz/words.dict; done
 
   oldest-rust:
     runs-on: ubuntu-latest
@@ -70,9 +107,9 @@ jobs:
       - run: cargo doc --no-deps --all-features
       - run: cargo package
       - name: It builds for WebAssembly
-        run: rustup target add wasm32-unknown-unknown && cargo build --target wasm32-unknown-unknown --features regex
+        run: rustup target add wasm32-unknown-unknown && cargo build --target wasm32-unknown-unknown --features regex,serde
       - name: The crate has no dependencies by default
-        run: test "$(cargo tree --edges all --prefix none | wc -l)" -eq 1
+        run: test "$(cargo tree --edges normal,build --prefix none | wc -l)" -eq 1
 
   dependencies:
     runs-on: ubuntu-latest
@@ -111,3 +148,8 @@ jobs:
       - run: cargo bench --no-run --locked
       - run: cargo bench --no-run --locked
         working-directory: compare/latest
+      # The programs that make the tables in compare/README.md.
+      - run: cargo fmt --check && cargo clippy --release --locked -- -D warnings
+        working-directory: compare/others
+      - run: cargo fmt --check && cargo clippy --release --locked -- -D warnings
+        working-directory: compare/instructions
