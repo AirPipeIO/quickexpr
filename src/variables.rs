@@ -159,4 +159,7 @@ impl Store for Variables {
         self.insert(name, value);
         Ok(())
     }
+    fn is_plain(&self) -> bool {
+        true
+    }
 }

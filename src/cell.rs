@@ -5,7 +5,7 @@ use crate::tree::Unary;
 use crate::value::Value;
 
 /// What a [`Cell`] holds. A number is what comes before `Boolean`, a string or a list what comes after
-/// `Empty`, and `Unset` is last.
+/// `Empty`, and what comes from `Unset` on is no value yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum Tag {
@@ -21,6 +21,8 @@ pub(crate) enum Tag {
     Kept,
     /// Nothing yet: a variable before its first value.
     Unset,
+    /// The same, but the evaluation's caller may have a value for it.
+    Ask,
 }
 
 /// A value, or where it is. `Empty` has any bits. The payload of every type is in the same place, so that a cell stays in two
@@ -34,6 +36,7 @@ pub(crate) struct Cell {
 impl Cell {
     pub(crate) const EMPTY: Cell = Cell { tag: Tag::Empty, bits: 0 };
     pub(crate) const UNSET: Cell = Cell { tag: Tag::Unset, bits: 0 };
+    pub(crate) const ASK: Cell = Cell { tag: Tag::Ask, bits: 0 };
 
     #[inline(always)]
     pub(crate) fn float(v: f64) -> Self {
@@ -98,6 +101,12 @@ impl Cell {
     #[inline(always)]
     pub(crate) fn is_scalar(self) -> bool {
         self.tag as u8 <= Tag::Empty as u8
+    }
+
+    /// Whether there is a value.
+    #[inline(always)]
+    pub(crate) fn is_set(self) -> bool {
+        (self.tag as u8) < Tag::Unset as u8
     }
 
     /// A number as a float.

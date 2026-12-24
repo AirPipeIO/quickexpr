@@ -46,6 +46,8 @@ pub(crate) enum Kind {
     /// A string literal with slots in it, and the first of them.
     Template(Text, u32),
     Slot(u32),
+    /// The variable of this number, in the place of a name that is read.
+    Variable(u32),
     Read(Name),
     /// The name before an assignment. As a value it is the name itself.
     Write(Name),

@@ -2,7 +2,7 @@
 
 use crate::convert::ToValue;
 use crate::error::Error;
-use crate::frame::Host;
+use crate::frame::{Assigned, Host, Keeps};
 use crate::value::Value;
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap};
@@ -74,6 +74,12 @@ pub trait Store: Source {
     ///
     /// The evaluation reads the name again from here, so it sees what became of the value.
     fn set(&mut self, name: &str, value: Value<'static>) -> Result<(), Error>;
+
+    /// Whether every name can be set, and gives the value it was given last. Then an evaluation need not copy what
+    /// it reads, and sets each name once, at its end or at its error.
+    fn is_plain(&self) -> bool {
+        false
+    }
 }
 
 /// No names.
@@ -145,6 +151,9 @@ impl<K: Borrow<str> + Hash + Eq + for<'n> From<&'n str>, S: BuildHasher> Store f
         }
         Ok(())
     }
+    fn is_plain(&self) -> bool {
+        true
+    }
 }
 
 impl<K: Borrow<str> + Ord + for<'n> From<&'n str>> Store for BTreeMap<K, Value<'static>> {
@@ -154,6 +163,9 @@ impl<K: Borrow<str> + Ord + for<'n> From<&'n str>> Store for BTreeMap<K, Value<'
             None => drop(self.insert(name.into(), value)),
         }
         Ok(())
+    }
+    fn is_plain(&self) -> bool {
+        true
     }
 }
 
@@ -167,11 +179,35 @@ impl<'a, S: Source + ?Sized> Host<'a> for Reader<'a, S> {
     fn set(&mut self, _: &str, _: Value<'static>) -> Result<(), Error> {
         Ok(())
     }
-    fn keeps(&self) -> bool {
-        false
+    fn keeps(&self) -> Keeps {
+        Keeps::Nothing
     }
     fn call(&mut self, name: &str, argument: &Value<'_>) -> Result<Option<Value<'a>>, Error> {
         self.0.call(name, argument)
+    }
+}
+
+/// An evaluation's view of a store that is changed when the evaluation is over.
+pub(crate) struct Collector<'a, S: ?Sized> {
+    pub store: &'a S,
+    pub assigned: Vec<(Assigned, Value<'a>)>,
+}
+
+impl<'a, S: Store + ?Sized> Host<'a> for Collector<'a, S> {
+    fn get(&mut self, name: &str) -> Result<Option<Value<'a>>, Error> {
+        self.store.get(name)
+    }
+    fn set(&mut self, _: &str, _: Value<'static>) -> Result<(), Error> {
+        Ok(())
+    }
+    fn keeps(&self) -> Keeps {
+        Keeps::AtEnd
+    }
+    fn hand_over(&mut self, variable: Assigned, value: Value<'a>) {
+        self.assigned.push((variable, value));
+    }
+    fn call(&mut self, name: &str, argument: &Value<'_>) -> Result<Option<Value<'a>>, Error> {
+        self.store.call(name, argument)
     }
 }
 
@@ -185,8 +221,8 @@ impl<'a, S: Store + ?Sized> Host<'a> for Writer<'_, S> {
     fn set(&mut self, name: &str, value: Value<'static>) -> Result<(), Error> {
         self.0.set(name, value)
     }
-    fn keeps(&self) -> bool {
-        true
+    fn keeps(&self) -> Keeps {
+        Keeps::AtOnce
     }
     fn call(&mut self, name: &str, argument: &Value<'_>) -> Result<Option<Value<'a>>, Error> {
         Ok(self.0.call(name, argument)?.map(Value::into_owned))
