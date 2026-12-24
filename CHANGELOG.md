@@ -26,6 +26,7 @@ Expressions:
 - `Error::show` underlines the part of the text that an error is about.
 - A pattern is limited by the memory it takes once it is compiled, no longer by its length. If one that comes from a
   value takes too much, the error is `Error::TooLarge`, where 0.1.0 had `Error::InvalidRegex`.
+- `math::asinh(0)` is `0` on Windows too, where it was `-0`.
 
 Speed: compiling and evaluating take less time and memory, and both take time in proportion to the length of the
 expression, however long it is. `contains` takes as long for a thousand members as for sixteen, if the expression writes
