@@ -56,7 +56,7 @@ When the names are not known while compiling, or the values come from somewhere 
 `Compiler::evalexpr_11()` is a `Compiler` like any other, so other settings can be added to it. It differs from
 `Compiler::new()`, which `Expr::new` and `quickexpr::eval` use, in two things:
 
-- It hardly has limits: text of any length, up to 1 GiB of strings and lists at one time, and 10,000 lists inside
+- It hardly has limits: text of any length, up to 1 GiB of strings and lists at one time, and 2,000 lists inside
   each other. `Compiler::new()` stops earlier, so use that for expressions from strangers.
 - `min` and `max` start from the largest and the smallest integer, as in evalexpr. In `Compiler::new()` they look
   only at the values they are given, which matters for floats beyond ±9.2e18 and for an empty list.
