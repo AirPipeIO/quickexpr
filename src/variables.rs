@@ -156,8 +156,7 @@ impl Source for Variables {
 
 impl Store for Variables {
     fn set(&mut self, name: &str, value: Value<'static>) -> Result<(), Error> {
-        self.insert(name, value);
-        Ok(())
+        self.map.set(name, value)
     }
     fn is_plain(&self) -> bool {
         true

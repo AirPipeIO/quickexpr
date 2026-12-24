@@ -1,6 +1,10 @@
 //! `Expr::eval_floats` gives what `Expr::eval` gives, and `Expr::eval_columns` gives that for each row.
 
+#[path = "common/times.rs"]
+mod times;
+
 use quickexpr::{Compiler, Error, Value};
+use times::times;
 
 const NAMES: [&str; 4] = ["a", "b", "c", "d"];
 
@@ -29,7 +33,9 @@ impl Random {
         let (d, e) = (self.below(depth), self.below(depth));
         match self.below(14) {
             0 => format!("-{}", self.number(d)),
-            1 => format!("{}({})", self.one(&["floor", "round", "ceil", "math::sqrt", "math::abs", "math::sin", "math::ln"]), self.number(d)),
+            1 => {
+                format!("{}({})", self.one(&["floor", "round", "ceil", "math::sqrt", "math::abs", "math::sin", "math::ln"]), self.number(d))
+            }
             2 => format!("{}({}, {})", self.one(&["min", "max", "math::pow", "math::hypot"]), self.number(d), self.number(e)),
             3 => format!("if({}, {}, {})", self.boolean(d), self.number(e), self.number(d)),
             4 => format!("({})", self.number(d)),
@@ -82,7 +88,7 @@ fn check(text: &str, slots: &[f64]) -> bool {
 fn floats_give_what_values_give() {
     let mut random = Random(0x9e37_79b9_7f4a_7c15);
     let numbers = [0.0, -0.0, 1.0, -1.0, 2.5, 0.1, 3.0, 1e300, -1e300, 1e-300, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 7.75];
-    let count = if cfg!(debug_assertions) { 20_000 } else { 400_000 };
+    let count = times(20_000, 400_000);
     let mut good = 0;
     for _ in 0..count {
         let text = random.chain();
@@ -105,7 +111,7 @@ fn same<T>(a: &Result<T, Error>, b: &Result<T, Error>, numbers: impl Fn(&T) -> V
 fn columns_give_what_each_row_gives() {
     let mut random = Random(0x2545_f491_4f6c_dd1d);
     let numbers = [0.0, -0.0, 1.0, -1.0, 2.5, 0.1, 3.0, 1e300, -1e300, 1e-300, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 7.75];
-    let count = if cfg!(debug_assertions) { 4_000 } else { 60_000 };
+    let count = times(4_000, 60_000);
     let plain = Compiler::new().names(&NAMES);
     let mut good = 0;
     for turn in 0..count {
@@ -114,7 +120,8 @@ fn columns_give_what_each_row_gives() {
         let Ok(expr) = compiler.compile(&text) else { continue };
         let rows = [0, 1, 3, 63, 64, 65, 200][random.below(7)];
         let columns = NAMES.map(|_| (0..rows).map(|_| numbers[random.below(numbers.len())]).collect::<Vec<_>>());
-        let expected: Result<Vec<f64>, Error> = (0..rows).map(|row| expr.eval_floats(&columns.each_ref().map(|column| column[row]))).collect();
+        let expected: Result<Vec<f64>, Error> =
+            (0..rows).map(|row| expr.eval_floats(&columns.each_ref().map(|column| column[row]))).collect();
         let mut results = vec![9.0; rows];
         let given = expr.eval_columns(&columns.each_ref().map(|column| &column[..]), &mut results).map(|()| results);
         assert!(same(&given, &expected, Vec::clone), "{text} with {columns:?}: {given:?} instead of {expected:?}");
@@ -147,7 +154,9 @@ fn columns_have_to_be_there() {
 #[test]
 fn what_floats_cannot_do_is_done_with_values() {
     let slots = [3.0, 4.0, 5.0, 6.0];
-    for text in ["len(\"abc\") + a", "contains((1.0, 3.0), a)", "a == 3", "a", "\"text\"", "()", "a; ", "if(a == 3.0, \"x\", 1)", "x = 1; x = a"] {
+    for text in
+        ["len(\"abc\") + a", "contains((1.0, 3.0), a)", "a == 3", "a", "\"text\"", "()", "a; ", "if(a == 3.0, \"x\", 1)", "x = 1; x = a"]
+    {
         check(text, &slots);
     }
     let expr = Compiler::new().names(&NAMES).compile("a + d").unwrap();
@@ -175,9 +184,9 @@ fn many_registers() {
 fn a_square_is_what_powf_gives() {
     let mut random = Random(42);
     let expr = Compiler::new().names(&NAMES).compile("a ^ 2").unwrap();
-    let count = if cfg!(debug_assertions) { 200_000 } else { 20_000_000 };
+    let count = times(200_000, 20_000_000);
     for _ in 0..count {
-        let bits = (random.below(1 << 32) as u64) << 32 | random.below(1 << 32) as u64;
+        let bits = (0..4).fold(0, |bits, _| bits << 16 | random.below(1 << 16) as u64);
         // Any float, and one between 1 and 4.
         for x in [f64::from_bits(bits), f64::from_bits(bits >> 11 | 0x3ff << 52), f64::from_bits(bits >> 11 | 0x400 << 52)] {
             let square = expr.eval_floats(&[x]).unwrap();

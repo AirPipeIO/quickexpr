@@ -1,6 +1,10 @@
 //! `Compiler::decimal` against sums done on paper: integers and strings.
 
+#[path = "common/times.rs"]
+mod times;
+
 use quickexpr::{Compiler, Value};
+use times::times;
 
 const DECIMAL: Compiler = Compiler::new().decimal().names(&["a", "b"]);
 
@@ -43,7 +47,7 @@ fn quotient(a: i128, b: i128) -> f64 {
 #[test]
 fn as_on_paper() {
     let operators = ["+", "-", "*", "/", "%"].map(|o| (o, DECIMAL.compile(&format!("a {o} b")).unwrap()));
-    let times = if cfg!(debug_assertions) { 20_000 } else { 300_000 };
+    let times = times(20_000, 300_000);
     let mut rng = Rng(20_261_224);
     for turn in 0..times {
         // Prices and rates, and then anything up to the limits.
@@ -76,7 +80,7 @@ fn powers() {
         (-0.3, 3.0, -0.027),
         (0.1, -1.0, 10.0),
         (0.1, 3.0, 0.001),
-        (1.05, 10.0, 1.62889462677744140625),
+        (1.05, 10.0, 1.6288946267774414),
         (0.7, -2.0, 1.0 / 0.49),
         (2.0, 0.5, 2f64.sqrt()),
         (0.0, -1.0, f64::INFINITY),
@@ -92,8 +96,20 @@ fn powers() {
 #[test]
 fn other_floats_are_as_before() {
     let odd = [
-        0.0, -0.0, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, f64::MAX, f64::MIN_POSITIVE, 5e-324, 1e-30, 1e300, 1.0 / 3.0,
-        std::f64::consts::PI, 1234567890.123456789, 9007199254740993.0,
+        0.0,
+        -0.0,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+        f64::MAX,
+        f64::MIN_POSITIVE,
+        5e-324,
+        1e-30,
+        1e300,
+        1.0 / 3.0,
+        std::f64::consts::PI,
+        1234567890.1234567,
+        9007199254740993.0,
     ];
     for operator in ["+", "-", "*", "/", "%"] {
         let text = format!("a {operator} b");
@@ -110,7 +126,9 @@ fn other_floats_are_as_before() {
 
 #[test]
 fn everything_else_stays() {
-    let eval = |text: &str| Compiler::new().decimal().compile(text).and_then(|expr| expr.eval(&[]).map(Value::into_owned)).map_err(|e| e.to_string());
+    let eval = |text: &str| {
+        Compiler::new().decimal().compile(text).and_then(|expr| expr.eval(&[]).map(Value::into_owned)).map_err(|e| e.to_string())
+    };
     for (text, want) in [
         ("1 / 4", Value::Int(0)),
         ("7 % 4", Value::Int(3)),
@@ -124,7 +142,8 @@ fn everything_else_stays() {
     ] {
         assert_eq!(eval(text), Ok(want), "{text}");
     }
-    let plain = |text: &str| Compiler::new().compile(text).and_then(|expr| expr.eval(&[]).map(Value::into_owned)).map_err(|e| e.to_string());
+    let plain =
+        |text: &str| Compiler::new().compile(text).and_then(|expr| expr.eval(&[]).map(Value::into_owned)).map_err(|e| e.to_string());
     for text in ["1 / 0", "1 % 0", "\"a\" + 1", "\"a\" * 2", "true - 1", "2 ^ \"a\"", "9223372036854775807 + 1", "()+1.5"] {
         assert_eq!(eval(text), plain(text), "{text}");
         assert!(eval(text).is_err(), "{text}");

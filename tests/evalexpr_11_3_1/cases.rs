@@ -485,14 +485,16 @@ pub const OTHER_CONTEXTS: &[Case] = &[
     ok("max(1,3)", Int(3)),
 ];
 
-/// From `test_builtin_functions`: results that come from the platform's maths library.
+/// From `test_builtin_functions`: results that come from the platform's maths library. `black_box` keeps the Rust compiler
+/// from working them out with the library of the machine that it runs on.
 pub fn platform_floats() -> Vec<(&'static str, f64)> {
+    use std::hint::black_box as at_run_time;
     vec![
-        ("math::exp(2)", 2.0f64.exp()),
-        ("math::exp2(2)", 2.0f64.exp2()),
-        ("math::pow(1.5, 1.3)", 1.5f64.powf(1.3)),
-        ("math::atan2(1.2, -5.5)", 1.2f64.atan2(-5.5)),
-        ("math::hypot(8.2, 1.1)", 8.2f64.hypot(1.1)),
+        ("math::exp(2)", at_run_time(2.0f64).exp()),
+        ("math::exp2(2)", at_run_time(2.0f64).exp2()),
+        ("math::pow(1.5, 1.3)", at_run_time(1.5f64).powf(1.3)),
+        ("math::atan2(1.2, -5.5)", at_run_time(1.2f64).atan2(-5.5)),
+        ("math::hypot(8.2, 1.1)", at_run_time(8.2f64).hypot(1.1)),
     ]
 }
 
@@ -500,7 +502,8 @@ pub fn platform_floats() -> Vec<(&'static str, f64)> {
 pub const LONG_EXPRESSION: &str = "x*0.2*5/4+x*2*4*1*1*1*1*1*1*1+7*math::sin(y)-z/math::sin(3.0/2.0/(1-x*4*1*1*1*1))";
 pub const LONG_EXPRESSION_NAMES: &[(&str, super::common::Lit)] = &[("x", Float(0.0)), ("y", Float(3.0)), ("z", Float(4.0))];
 pub fn long_expression_result() -> f64 {
-    7.0 * 3.0f64.sin() - 4.0 / 1.5f64.sin()
+    use std::hint::black_box as at_run_time;
+    7.0 * at_run_time(3.0f64).sin() - 4.0 / at_run_time(1.5f64).sin()
 }
 
 pub const GROUPS: &[Group] = &[

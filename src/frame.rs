@@ -16,6 +16,10 @@ use std::borrow::Cow;
 pub(crate) trait Host<'a> {
     /// The value of a variable.
     fn get(&mut self, name: &str) -> Result<Option<Value<'a>>, Error>;
+    /// The type of that value.
+    fn type_of(&mut self, name: &str) -> Result<Option<Type>, Error> {
+        Ok(self.get(name)?.map(|value| value.type_of()))
+    }
     /// Give a variable a value.
     fn set(&mut self, name: &str, value: Value<'static>) -> Result<(), Error>;
     /// What becomes of what is assigned.
@@ -123,6 +127,8 @@ impl<'a, 'h> Frame<'a, 'h> {
         let mut first = 0;
         for (at, step) in program.steps.iter().enumerate() {
             match step.code {
+                // What the store has after this may be another value.
+                Code::Assign | Code::AssignNamed if self.kept.through => break,
                 Code::Assign if program.setup.untyped => {}
                 Code::Load | Code::Assign => {
                     let Ok(cell) = self.start(step.to, registers) else { continue };
@@ -172,6 +178,7 @@ impl<'a, 'h> Frame<'a, 'h> {
         let (a, b) = (registers.get(step.a), registers.get(step.b));
         match step.code {
             Code::Load => self.load(step.to, registers),
+            Code::LoadAgain => self.load_again(step.to, registers),
             Code::Assign => self.assign(step.to, a, registers),
             _ => self.work(step, a, b, registers),
         }
@@ -354,10 +361,12 @@ impl<'a, 'h> Frame<'a, 'h> {
             _ => {
                 // A list that this evaluation made: the member leaves it.
                 let mut value = self.kept.take(list.bits as u32);
-                return indexes.try_fold(&mut value, |list, at| match list {
-                    Value::Tuple(list) => list.get_mut(at).ok_or(Error::OutOfBounds),
-                    other => Err(Error::expected(Expected::Tuple, other)),
-                }).map(|member| std::mem::replace(member, Value::Empty));
+                return indexes
+                    .try_fold(&mut value, |list, at| match list {
+                        Value::Tuple(list) => list.get_mut(at).ok_or(Error::OutOfBounds),
+                        other => Err(Error::expected(Expected::Tuple, other)),
+                    })
+                    .map(|member| std::mem::replace(member, Value::Empty));
             }
         };
         let member = member(kept, indexes)?;
@@ -436,6 +445,17 @@ impl<'a, 'h> Frame<'a, 'h> {
         }
     }
 
+    /// The same for one whose value the host may have changed.
+    fn load_again(&mut self, variable: u32, registers: &mut View<'_>) -> Result<Cell, Error> {
+        registers.set(variable, Cell::ASK);
+        self.load(variable, registers)
+    }
+
+    /// Whether the host gets what is assigned to a variable at once. One that has a slot is this evaluation's own.
+    fn is_told(&self, variable: u32) -> bool {
+        self.kept.through && self.program.variables[variable as usize].slot.is_none()
+    }
+
     /// The value of a variable, which is the host's if it was not assigned to yet.
     fn start(&mut self, variable: u32, registers: &View<'_>) -> Result<Cell, Error> {
         let cell = registers.get(variable);
@@ -455,7 +475,12 @@ impl<'a, 'h> Frame<'a, 'h> {
     }
 
     fn assign(&mut self, variable: u32, value: Cell, registers: &View<'_>) -> Result<Cell, Error> {
-        if !self.program.setup.untyped {
+        let through = self.is_told(variable);
+        if through && !self.program.setup.untyped {
+            if let Some(old) = self.host.type_of(self.name(variable))? {
+                keeps_type(old, self.values().get(value, &mut spare()))?;
+            }
+        } else if !self.program.setup.untyped {
             let old = self.start(variable, registers)?;
             if old.is_set() {
                 let mut spare = spare();
@@ -463,8 +488,7 @@ impl<'a, 'h> Frame<'a, 'h> {
                 keeps_type(old, self.values().get(value, &mut spare))?;
             }
         }
-        // A variable that has a slot is this evaluation's own.
-        if self.kept.through && self.program.variables[variable as usize].slot.is_none() {
+        if through {
             // What it had before is gone.
             let old = self.values().get(registers.get(variable), &mut spare()).size();
             self.stored = self.stored.saturating_sub(old);
@@ -494,6 +518,7 @@ impl<'a, 'h> Frame<'a, 'h> {
             None => value,
             Some(operator) => {
                 let old = match (variable, known) {
+                    (Some(variable), _) if self.is_told(variable) => self.load_again(variable, registers)?,
                     (Some(variable), _) => self.load(variable, registers)?,
                     (_, Some(known)) => {
                         let old = self.others[known].1.clone();
@@ -510,7 +535,8 @@ impl<'a, 'h> Frame<'a, 'h> {
         };
         if let Some(variable) = variable {
             let cell = self.assign(variable, value, registers)?;
-            registers.set(variable, cell);
+            // The compiler does not know that it was read here.
+            registers.set(variable, if self.is_told(variable) { Cell::ASK } else { cell });
             return Ok(());
         }
         let value = self.take(value)?;

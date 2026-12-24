@@ -269,7 +269,7 @@ impl fmt::Display for Shown<'_> {
         let after = if part.contains('\n') { "" } else { after.split('\n').next().unwrap_or_default() };
         let part = part.split('\n').next().unwrap_or_default().trim_end_matches('\r');
         let length = before.chars().count();
-        let skipped = if length > LINE / 2 { length - LINE / 2 } else { 0 };
+        let skipped = length.saturating_sub(LINE / 2);
         let before: String = before.chars().skip(skipped).collect();
         let start = if skipped > 0 { "..." } else { "" };
         let part: String = part.chars().take(LINE).collect();

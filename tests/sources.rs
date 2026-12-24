@@ -1,9 +1,13 @@
 //! Values by name, and assignments that stay.
 
-use quickexpr::{eval_mut, eval_with, Compiler, Error, Expr, FromValue, Source, Store, ToValue, Value, Variables};
+#[path = "common/times.rs"]
+mod times;
+
+use quickexpr::{eval_mut, eval_with, Compiler, Error, Expr, FromValue, Source, Store, Term, TermKind, ToValue, Value, Variables};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use times::times;
 
 #[test]
 fn everything_that_is_a_source() {
@@ -98,12 +102,14 @@ fn a_variable_keeps_its_type_between_evaluations() {
 /// A store with rules of its own.
 struct Meter {
     level: f64,
+    history: Vec<f64>,
 }
 
 impl Source for Meter {
     fn get(&self, name: &str) -> Result<Option<Value<'_>>, Error> {
         match name {
             "level" => Ok(Some(self.level.into())),
+            "history" => Ok(Some(self.history.to_value())),
             "broken" => Err("the meter is broken".into()),
             _ => Ok(None),
         }
@@ -119,7 +125,10 @@ impl Source for Meter {
 impl Store for Meter {
     fn set(&mut self, name: &str, value: Value<'static>) -> Result<(), Error> {
         match name {
-            "level" => self.level = value.as_number()?.clamp(0.0, 10.0),
+            "level" => {
+                self.level = value.as_number()?.clamp(0.0, 10.0);
+                self.history.push(self.level);
+            }
             _ => return Err(format!("{name} cannot be changed").into()),
         }
         Ok(())
@@ -128,11 +137,17 @@ impl Store for Meter {
 
 #[test]
 fn a_store_of_ones_own() {
-    let mut meter = Meter { level: 1.0 };
+    let mut meter = Meter { level: 1.0, history: Vec::new() };
     assert_eq!(eval_mut("level = 25.0; level", &mut meter), Ok(Value::Float(10.0)));
     assert_eq!(eval_mut("above 9.5", &mut meter), Ok(Value::Boolean(true)));
     assert_eq!(eval_with("above(1) && above 11", &meter), Ok(Value::Boolean(false)));
     assert_eq!(eval_with("below 1", &meter), Err(Error::UnknownFunction("below".into())));
+    assert_eq!(eval_mut("level = 2.0; level = 0.5; history", &mut meter), Ok(Value::Tuple([10.0, 2.0, 0.5].map(Value::Float).into())));
+    // A list is copied only for an expression that may change it.
+    meter.history = vec![0.0; 1000];
+    let compiler = Compiler::new().max_built_bytes(1000);
+    assert_eq!(compiler.compile("len(history)").unwrap().eval_mut(&mut meter), Ok(Value::Int(1000)));
+    assert_eq!(compiler.compile("level = 1.0; len(history)").unwrap().eval_mut(&mut meter), Err(Error::TooLarge(1000)));
     assert_eq!(eval_mut("other = 1", &mut meter), Err(Error::Message("other cannot be changed".into())));
     assert_eq!(eval_with("1 + broken", &meter), Err(Error::Message("the meter is broken".into())));
     let located = Compiler::new().locate_errors().compile("1 + broken").unwrap();
@@ -188,4 +203,165 @@ fn names_that_are_numbers() {
     let hex = |name: &str| i64::from_str_radix(name.strip_prefix('$')?, 16).ok();
     assert_eq!(quickexpr::eval_with("$fd + $0a", &hex), Ok(Value::Int(263)));
     assert_eq!(quickexpr::eval_with("$fx", &hex), Err(Error::UnknownVariable("$fx".into())));
+}
+
+/// A store in which setting one name changes another, so every name has to be read when its turn comes, and not before.
+#[derive(Clone, Debug, PartialEq)]
+struct Linked([Value<'static>; 4]);
+
+const LINKED: [&str; 4] = ["a", "b", "c", "d"];
+
+impl Source for Linked {
+    fn get(&self, name: &str) -> Result<Option<Value<'_>>, Error> {
+        Ok(LINKED.iter().position(|one| *one == name).map(|at| self.0[at].to_value()))
+    }
+}
+
+impl Store for Linked {
+    fn set(&mut self, name: &str, value: Value<'static>) -> Result<(), Error> {
+        let at = LINKED.iter().position(|one| *one == name).ok_or("no such name")?;
+        if let (Value::Int(int), Value::Int(next)) = (&value, &self.0[(at + 1) % 4]) {
+            self.0[(at + 1) % 4] = Value::Int((next + int) % 1000);
+        }
+        self.0[at] = value;
+        Ok(())
+    }
+}
+
+/// What the language says, one term after the other.
+fn plainly(term: Term<'_>, store: &mut Linked, short: bool) -> Result<Value<'static>, Error> {
+    let operands: Vec<Term> = term.operands().collect();
+    let combine = |operator: &str, left: Value<'static>, right: Value<'static>| {
+        let (names, values) = (["left", "right"], [left, right]);
+        let step = Compiler::new().names(&names).compile(&format!("left {operator} right"))?;
+        step.eval(&values).map(Value::into_owned)
+    };
+    match term.kind() {
+        TermKind::Value(value) => Ok(value.clone()),
+        TermKind::Name(name) => store.get(name)?.map(Value::into_owned).ok_or_else(|| Error::UnknownVariable(name.into())),
+        TermKind::Binary(operator @ ("&&" | "||")) if short => {
+            let left = plainly(operands[0], store, short)?;
+            match left.as_bool()? == (operator == "||") {
+                true => Ok(left),
+                false => plainly(operands[1], store, short)?.as_bool().map(Value::Boolean),
+            }
+        }
+        TermKind::Call("if") if short => {
+            let test = plainly(operands[0], store, short)?.as_bool()?;
+            plainly(operands[if test { 1 } else { 2 }], store, short)
+        }
+        TermKind::Assign(operator) => {
+            // The name comes first when it has to be worked out.
+            let name = match operands[0].kind() {
+                TermKind::Target(name) => name.to_string(),
+                _ => plainly(operands[0], store, short)?.as_str()?.to_string(),
+            };
+            let mut value = plainly(operands[1], store, short)?;
+            let old = store.get(&name)?.map(Value::into_owned);
+            if operator != "=" {
+                let old = old.clone().ok_or_else(|| Error::UnknownVariable(name.as_str().into()))?;
+                value = combine(operator.trim_end_matches('='), old, value)?;
+            }
+            if old.is_some_and(|old| old.type_of() != value.type_of()) {
+                return Err("another type".into());
+            }
+            store.set(&name, value).map(|()| Value::Empty)
+        }
+        kind => {
+            let values = operands.into_iter().map(|term| plainly(term, store, short)).collect::<Result<Vec<_>, _>>()?;
+            match (kind, <[_; 2]>::try_from(values.clone())) {
+                (TermKind::Binary(operator), Ok([left, right])) => combine(operator, left, right),
+                (TermKind::Chain, _) => Ok(values.last().cloned().unwrap_or(Value::Empty)),
+                (TermKind::List, _) => Ok(Value::Tuple(values)),
+                (TermKind::Call("if"), _) => Ok(values[if values[0].as_bool()? { 1 } else { 2 }].clone()),
+                (TermKind::Call(name), _) => {
+                    let call = Compiler::new().names(&["all"]).compile(&format!("{name}(all)"))?;
+                    call.eval(&[Value::Tuple(values)]).map(Value::into_owned)
+                }
+                (kind, _) => panic!("{kind:?}"),
+            }
+        }
+    }
+}
+
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 20) % n
+    }
+
+    fn number(&mut self, depth: u32) -> String {
+        let name = LINKED[self.below(4) as usize];
+        if depth == 0 {
+            return if self.below(4) == 0 { self.below(9).to_string() } else { name.into() };
+        }
+        let next = depth - 1;
+        match self.below(12) {
+            0..=2 => name.into(),
+            3 | 4 => format!("({} + {})", self.number(next), self.number(next)),
+            5 => format!("({}; {})", self.assignment(next), self.number(next)),
+            6 => format!("({}; {}; {})", self.assignment(next), self.assignment(next), self.number(next)),
+            7 => format!("max({}, {})", self.number(next), self.number(next)),
+            8 => format!("if({}, {}, {})", self.test(next), self.number(next), self.number(next)),
+            9 => format!("len(\"x\", {}, {})", self.number(next), self.number(next)),
+            10 => format!("({} * {} % 97)", self.number(next), self.number(next)),
+            _ => format!("min({}, {}, {})", self.number(next), self.number(next), self.number(next)),
+        }
+    }
+
+    fn test(&mut self, depth: u32) -> String {
+        let next = depth.saturating_sub(1);
+        match self.below(if depth == 0 { 2 } else { 6 }) {
+            0 => format!("{} > {}", self.number(next), self.number(next)),
+            1 => format!("{} == {}", self.number(next), self.number(next)),
+            2 => format!("({} && {})", self.test(next), self.test(next)),
+            3 => format!("({} || {})", self.test(next), self.test(next)),
+            4 => format!("({}; {})", self.assignment(next), self.test(next)),
+            _ => format!("({}, {}) == ({}, {})", self.number(next), self.number(next), self.number(next), self.number(next)),
+        }
+    }
+
+    fn assignment(&mut self, depth: u32) -> String {
+        let name = LINKED[self.below(4) as usize];
+        let value = if self.below(40) == 0 { self.test(depth) } else { self.number(depth) };
+        match self.below(9) {
+            0 => format!("(\"{name}\") = {value}"),
+            1 => format!("(\"\" + \"{name}\") += {value}"),
+            2 | 3 => format!("{name} += {value}"),
+            _ => format!("{name} = {value}"),
+        }
+    }
+}
+
+#[test]
+fn every_name_is_read_when_its_turn_comes() {
+    let mut random = Random(88_172_645_463_325_252);
+    let settings = [Compiler::new(), Compiler::new().short_circuit(), Compiler::new().short_circuit().locate_errors()];
+    let mut good = 0;
+    let times = times(10_000, 100_000);
+    for turn in 0..times {
+        let depth = 1 + (turn % 3) as u32;
+        let mut text = random.number(depth);
+        for _ in 0..random.below(4) {
+            text = format!("{}; {text}", if random.below(3) == 0 { random.test(depth) } else { random.assignment(depth) });
+        }
+        for (at, compiler) in settings.iter().enumerate() {
+            let expr = compiler.compile(&text).unwrap();
+            let start = Linked([1, 2, 30, 400].map(Value::Int));
+            let (mut store, mut plain) = (start.clone(), start);
+            let result = expr.eval_mut(&mut store).map(Value::into_owned);
+            let expected = plainly(expr.syntax().root(), &mut plain, at > 0);
+            assert_eq!(result.is_ok(), expected.is_ok(), "{text}: {result:?}, {expected:?}");
+            if let (Ok(result), Ok(expected)) = (result, expected) {
+                assert_eq!(result, expected, "{text}");
+                good += 1;
+            }
+            assert_eq!(store, plain, "{text}");
+        }
+    }
+    assert!(good > times, "only {good}");
 }

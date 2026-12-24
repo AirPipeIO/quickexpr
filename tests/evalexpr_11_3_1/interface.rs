@@ -3,9 +3,7 @@
 //!
 //! evalexpr is copyright (c) 2019 Sebastian Schmidt, MIT licence: see `LICENSE` in this directory.
 
-use quickexpr::{
-    eval, eval_with, Compiler, Error, Expected, Expr, Function, Role, Source, Store, TermKind, Type, Value, Variables,
-};
+use quickexpr::{eval, eval_with, Compiler, Error, Expected, Expr, Function, Role, Source, Store, TermKind, Type, Value, Variables};
 
 fn number(argument: &Value<'_>, int: fn(i64) -> i64, float: fn(f64) -> f64) -> Result<Value<'static>, Error> {
     match argument {

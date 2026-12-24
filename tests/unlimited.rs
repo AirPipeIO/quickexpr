@@ -34,6 +34,7 @@ fn shapes(n: usize) -> Vec<(&'static str, String)> {
         ("a chain of lists", around("1, 2; ", "3", "")),
         ("lists in lists", around("(1, ", "1", ")")),
         ("strings", around("\"a\" + ", "\"b\"", "")),
+        ("strings of a hundred characters", around(&format!("\"{}\" + ", "a".repeat(100)), "\"b\"", "")),
         ("comments", around("/**/ ", "1", "")),
         ("names with comments in them", around("a/**/", "b", "")),
         ("a long name", "a".repeat(n)),
@@ -63,11 +64,14 @@ fn run(text: &str) {
 fn time_grows_with_the_length() {
     let time = |text: &str| {
         // The fastest of some, since other tests run beside this one.
-        (0..3).map(|_| {
-            let start = Instant::now();
-            on_small_stack(|| run(text));
-            start.elapsed()
-        }).min().unwrap()
+        (0..3)
+            .map(|_| {
+                let start = Instant::now();
+                on_small_stack(|| run(text));
+                start.elapsed()
+            })
+            .min()
+            .unwrap()
     };
     let mut slow = Vec::new();
     for ((what, short), (_, long)) in shapes(500).into_iter().zip(shapes(8_000)) {
@@ -121,4 +125,45 @@ fn memory_that_is_held_ends() {
     let text = "len(a + a); ".repeat(10_000) + "1";
     let variables = Variables::from([("a", "x".repeat(20_000))]);
     assert_eq!(compiler.max_held_bytes(100_000).compile(&text).unwrap().eval_with(&variables), Ok(Value::Int(1)));
+}
+
+/// The lists that `into_owned` finds deep inside others come back to their places.
+#[test]
+fn deep_lists_stay_as_they_are() {
+    /// A list whose first member goes on so deep, with others beside it that are as deep or less.
+    fn list(depth: u64, random: &mut u64) -> Value<'static> {
+        let mut value = Value::Tuple(Vec::new());
+        for level in 0..depth {
+            *random ^= *random << 13;
+            *random ^= *random >> 7;
+            *random ^= *random << 17;
+            let beside = match *random % 7 {
+                0 => Value::Tuple(Vec::new()),
+                1 => Value::Tuple(vec![Value::Int(level as i64), "in".into()]),
+                2 if level < 40 => value.clone(),
+                3 => Value::Empty,
+                4 => format!("text {level}").into(),
+                _ => Value::Int(level as i64),
+            };
+            value = Value::Tuple(match *random >> 60 {
+                0..=6 => vec![value, beside],
+                7..=13 => vec![beside, value],
+                14 => vec![beside.clone(), value, beside],
+                _ => vec![value],
+            });
+        }
+        value
+    }
+    let mut random = 88_172_645_463_325_252;
+    for depth in (0..140).chain([300]) {
+        for _ in 0..4 {
+            let value = list(depth, &mut random);
+            assert_eq!(value.clone().into_owned(), value, "{depth}");
+        }
+    }
+    let mut deep = Value::Int(1);
+    for level in 0..5000 {
+        deep = Value::Tuple(vec![Value::Int(level), deep]);
+    }
+    assert_eq!(deep.clone().into_owned(), deep);
 }

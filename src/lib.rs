@@ -132,12 +132,15 @@ mod ops;
 mod pattern;
 mod program;
 mod run;
-mod settings;
 #[cfg(feature = "serde")]
 mod serde;
+mod settings;
 mod source;
 mod stack;
 mod syntax;
+#[cfg(test)]
+#[path = "../tests/common/times.rs"]
+mod times;
 mod token;
 mod tree;
 mod value;
@@ -325,17 +328,25 @@ impl Expr {
     /// ```
     pub fn eval_mut<S: Store + ?Sized>(&self, store: &mut S) -> Result<Value<'_>, Error> {
         if !store.is_plain() {
-            return self.0.run_with(&[], &mut Writer(store));
+            // Nothing has to be copied to be read when nothing changes meanwhile.
+            return match self.0.assigns() {
+                true => self.0.asking().run_with(&[], &mut Writer(store)),
+                false => self.0.run_with(&[], &mut Reader(&*store)).map(Value::into_owned),
+            };
         }
-        let mut collector = Collector { store: &*store, assigned: Vec::new() };
+        let mut collector = Collector { store: &*store, first: None, more: Vec::new() };
         let result = self.0.run_with(&[], &mut collector).map(Value::into_owned);
         // What borrows from the store is copied before the store changes.
-        let assigned: Vec<_> = collector.assigned.into_iter().map(|(to, value)| (to, value.into_owned())).collect();
-        for (to, value) in assigned {
-            match to {
-                Assigned::Variable(variable) => store.set(&self.0.variables[variable].name, value)?,
-                Assigned::Name(name) => store.set(&name, value)?,
-            }
+        let Collector { first: Some((to, value)), more, .. } = collector else { return result };
+        let value = value.into_owned();
+        let more: Vec<_> = more.into_iter().map(|(to, value)| (to, value.into_owned())).collect();
+        let mut set = |to: Assigned, value| match &to {
+            Assigned::Variable(variable) => store.set(&self.0.variables[*variable].name, value),
+            Assigned::Name(name) => store.set(name, value),
+        };
+        set(to, value)?;
+        for (to, value) in more {
+            set(to, value)?;
         }
         result
     }

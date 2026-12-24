@@ -161,17 +161,37 @@ impl<'a> Value<'a> {
 
     /// The same value, holding copies of any text it borrowed.
     pub fn into_owned(self) -> Value<'static> {
-        // As many lists inside each other as recursion is certain to have the stack for.
-        self.own(32)
+        let mut cut = Vec::new();
+        let value = self.own(LEVELS, &mut cut);
+        match cut.is_empty() {
+            true => value,
+            false => own_deep(value, cut),
+        }
     }
 
-    fn own(self, depth: usize) -> Value<'static> {
+    /// [`Value::into_owned`] for so many levels of lists. The lists in the last go into `cut`, and empty ones take their
+    /// places.
+    fn own(self, levels: usize, cut: &mut Vec<Vec<Value<'a>>>) -> Value<'static> {
         match self {
             Value::String(s) => Value::String(Cow::Owned(s.into_owned())),
-            // This takes no memory: the values stay where they are.
-            Value::Tuple(t) if depth > 0 => Value::Tuple(t.into_iter().map(|value| value.own(depth - 1)).collect()),
-            Value::Tuple(t) => own_deep(t),
+            Value::Tuple(t) => match levels.checked_sub(1) {
+                // This takes no memory: the values stay where they are.
+                Some(levels) => Value::Tuple(t.into_iter().map(|value| value.own(levels, cut)).collect()),
+                None => {
+                    cut.push(t);
+                    Value::Tuple(Vec::new())
+                }
+            },
             v => v.scalar(),
+        }
+    }
+
+    /// Put lists into the places that [`Value::own`] left for them.
+    fn fill(&mut self, levels: usize, lists: &mut impl Iterator<Item = Value<'static>>) {
+        let Value::Tuple(t) = self else { return };
+        match levels.checked_sub(1) {
+            Some(levels) => t.iter_mut().for_each(|value| value.fill(levels, lists)),
+            None => *self = lists.next().unwrap_or(Value::Empty),
         }
     }
 
@@ -245,23 +265,27 @@ fn has_list(list: &[Value<'_>]) -> bool {
     list.iter().any(|value| matches!(value, Value::Tuple(_)))
 }
 
-/// [`Value::into_owned`] for a list, without recursion.
-fn own_deep(list: Vec<Value<'_>>) -> Value<'static> {
-    let mut open = vec![(list.into_iter(), Vec::new())];
-    loop {
-        let Some((rest, made)) = open.last_mut() else { return Value::Empty };
-        match rest.next() {
-            Some(Value::Tuple(inner)) if has_list(&inner) => open.push((inner.into_iter(), Vec::new())),
-            Some(value) => made.push(value.own(1)),
-            None => {
-                let made = open.pop().map_or(Value::Empty, |(_, made)| Value::Tuple(made));
-                match open.last_mut() {
-                    Some((_, outer)) => outer.push(made),
-                    None => return made,
-                }
-            }
+/// As many lists inside each other as recursion is certain to have the stack for.
+const LEVELS: usize = 32;
+
+/// The rest of [`Value::into_owned`]: `top` has empty lists in the places of those in `cut`.
+fn own_deep(mut top: Value<'static>, mut cut: Vec<Vec<Value<'_>>>) -> Value<'static> {
+    // Each list, and where those that were cut out of it begin. They come after all that were there before.
+    let mut made = Vec::new();
+    while let Some(list) = cut.get_mut(made.len()).map(std::mem::take) {
+        let inner = cut.len();
+        made.push((Value::Tuple(list).own(LEVELS, &mut cut), inner));
+    }
+    // So the last ones have none cut out, and each is whole before it goes into another.
+    for at in (0..made.len()).rev() {
+        let (outer, rest) = made.split_at_mut(at + 1);
+        if let Some((value, inner)) = outer.last_mut() {
+            let lists = rest.iter_mut().skip(*inner - at - 1);
+            value.fill(LEVELS, &mut lists.map(|(list, _)| std::mem::replace(list, Value::Empty)));
         }
     }
+    top.fill(LEVELS, &mut made.into_iter().map(|(list, _)| list));
+    top
 }
 
 /// A copy of a list, its values made by `copy_one`, which is only given lists that have none in them.

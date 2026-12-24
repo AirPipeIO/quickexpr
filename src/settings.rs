@@ -68,7 +68,7 @@ impl Compiler<'_> {
     /// The language's function of this name, as the settings want it.
     pub(crate) fn builtin(&self, name: &str) -> Option<Builtin> {
         let function = match Builtin::by_name(name) {
-            Some(function) => Some(function).filter(|_| self.has(name)),
+            Some(function) => self.has(name).then_some(function),
             None if self.short_names => ["math::", "str::"].iter().find_map(|module| {
                 let long = format!("{module}{name}");
                 Builtin::by_name(&long).filter(|_| self.has(name) || self.has(&long))

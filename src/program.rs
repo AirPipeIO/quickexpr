@@ -101,6 +101,8 @@ pub(crate) enum Code {
     Join,
     /// An assignment to a name that is only known now: the one at `b` in [`Extra::named`].
     AssignNamed,
+    /// Ask the evaluation's caller for the variable `to`, whether it has a value or not. Only [`Program::asking`] has it.
+    LoadAgain,
     /// The error at `b` in [`Extra::failures`]. An expression that is wrong is one when it is evaluated,
     /// where the mistake is, unless its compiler is strict.
     Fail,
@@ -163,7 +165,6 @@ impl Code {
     pub(crate) fn makes(self) -> bool {
         self as u8 >= Code::Make as u8
     }
-
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -257,6 +258,18 @@ pub(crate) struct Input {
     pub to: u32,
 }
 
+/// A variable that the caller of the evaluation has is read again after something was assigned. A [`Store`] with rules
+/// of its own may give another value then.
+///
+/// [`Store`]: crate::Store
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Again {
+    /// The step before which that is, the variable, and its place in the text.
+    pub step: u32,
+    pub variable: u32,
+    pub span: Span,
+}
+
 /// Programs that need no more registers than this are ready to run: see [`Constants::Few`].
 pub(crate) const FEW: usize = 16;
 
@@ -297,6 +310,9 @@ pub(crate) struct Program {
     /// The same for slots that are all floats, made when it is first needed. `None` if there is something
     /// in it that floats cannot do.
     pub floats: OnceLock<Option<Box<Floats>>>,
+    pub again: Box<[Again]>,
+    /// The program with a step for each of `again`, made when it is first needed.
+    pub asking: OnceLock<Box<Program>>,
 }
 
 impl Setup {
@@ -356,6 +372,46 @@ impl Program {
     pub(crate) fn syntax(&self) -> Syntax {
         let (compiler, source) = self.again();
         Syntax::new(&compiler.locate_errors(), source)
+    }
+
+    /// The program for a store with rules of its own.
+    pub(crate) fn asking(&self) -> &Program {
+        if self.again.is_empty() {
+            return self;
+        }
+        self.asking.get_or_init(|| {
+            let mut program = Program { again: Box::default(), floats: OnceLock::new(), asking: OnceLock::new(), ..self.clone() };
+            let mut steps = Vec::with_capacity(self.steps.len() + self.again.len());
+            let mut spans = Vec::new();
+            // Where each step is now. A jump to a step goes to what is put before it.
+            let mut places = Vec::with_capacity(self.steps.len() + 1);
+            let mut again = self.again.iter().peekable();
+            let old = self.extra.as_ref().map_or(&[][..], |extra| &extra.spans);
+            for at in 0..=self.steps.len() {
+                places.push(steps.len() as u32);
+                while let Some(Again { variable, span, .. }) = again.next_if(|again| again.step as usize == at) {
+                    steps.push(Step { code: Code::LoadAgain, function: Builtin::If, to: *variable, a: 0, b: 0 });
+                    spans.push(*span);
+                }
+                steps.extend(self.steps.get(at));
+                spans.extend(old.get(at));
+            }
+            for step in &mut steps {
+                if matches!(step.code, Code::Jump | Code::Unless | Code::IfFalse | Code::IfTrue) {
+                    step.b = places[step.b as usize];
+                }
+            }
+            program.steps = steps.into();
+            if let (Some(extra), false) = (&mut program.extra, old.is_empty()) {
+                extra.spans = spans;
+            }
+            Box::new(program)
+        })
+    }
+
+    /// Whether an evaluation may assign to anything.
+    pub(crate) fn assigns(&self) -> bool {
+        self.steps.iter().any(|step| matches!(step.code, Code::Assign | Code::AssignNamed))
     }
 
     /// The list that a cell stands for and how to find its members, if it is a long one that the expression writes.

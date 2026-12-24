@@ -1,6 +1,10 @@
 //! [`Compiler::check`]: what it finds is a mistake whatever the values are, and what it says of the result is so.
 
+#[path = "common/times.rs"]
+mod times;
+
 use quickexpr::{Compiler, Error, Expected, FromValue, Function, Part, ToValue, Type, Types, Value, Variables};
+use times::times;
 
 /// The names of the tests: each has its type's first letter.
 fn types(name: &str) -> Option<Types> {
@@ -90,6 +94,10 @@ fn the_type_of_the_result() {
     gives(plain.untyped_variables().short_circuit(), "b && (i = s; true); i", Types::STRING | Types::INT);
     gives(plain.untyped_variables().short_circuit(), "if(b, i = s, ()); i", Types::STRING | Types::INT);
     gives(plain.constants(&[("rate", Value::Float(0.5))]), "i * rate", Types::FLOAT);
+    // A name that is a slot too is the slot.
+    let both = plain.constants(&[("i", Value::Float(0.5))]);
+    gives(both, "i", Types::FLOAT);
+    gives(both.names(&["i"]), "i = i + 1; i", Types::INT);
     gives(plain.late_names(&["later"]), "later + 1", Types::NUMBER);
     gives(plain.late_names(&["later"]), "later(1)", Types::ANY);
 }
@@ -232,8 +240,28 @@ fn an_evaluation_agrees() {
     const VALUES: [&str; 12] = ["1", "0", "2.5", "\"a\"", "\"\"", "true", "false", "()", "(1, \"a\")", "x", "y", "3"];
     const BINARY: [&str; 15] = ["+", "+", "-", "*", "/", "%", "^", "==", "!=", "<", ">=", "&&", "||", ", ", "; "];
     const CALLS: [&str; 22] = [
-        "min", "max", "if", "if", "len", "typeof", "floor", "math::abs", "math::pow", "math::is_nan", "bitand", "bitnot", "contains", "contains_any",
-        "str::trim", "str::from", "str::substring", "str::to_uppercase", "typed", "typed_list", "typed_option", "own",
+        "min",
+        "max",
+        "if",
+        "if",
+        "len",
+        "typeof",
+        "floor",
+        "math::abs",
+        "math::pow",
+        "math::is_nan",
+        "bitand",
+        "bitnot",
+        "contains",
+        "contains_any",
+        "str::trim",
+        "str::from",
+        "str::substring",
+        "str::to_uppercase",
+        "typed",
+        "typed_list",
+        "typed_option",
+        "own",
     ];
     struct Random(u64);
     impl Random {
@@ -241,7 +269,7 @@ fn an_evaluation_agrees() {
             self.0 ^= self.0 << 13;
             self.0 ^= self.0 >> 7;
             self.0 ^= self.0 << 17;
-            (self.0 >> 11) as usize % n
+            ((self.0 >> 11) % n as u64) as usize
         }
         fn expression(&mut self, depth: usize) -> String {
             if depth == 0 || self.below(4) == 0 {
@@ -302,7 +330,7 @@ fn an_evaluation_agrees() {
     ];
     let mut random = Random(88_172_645_463_325_252);
     let (mut right, mut refused, mut exact) = (0, 0, 0);
-    for turn in 0..if cfg!(debug_assertions) { 60_000 } else { 1_500_000 } {
+    for turn in 0..times(60_000, 1_500_000) {
         let compiler = compilers[turn % compilers.len()];
         let depth = 1 + random.below(4);
         let text = random.expression(depth);

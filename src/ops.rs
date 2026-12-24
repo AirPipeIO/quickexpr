@@ -63,9 +63,7 @@ pub(crate) fn refused(operator: Binary, l: &Value<'_>, r: &Value<'_>) -> Error {
         Binary::Div => arithmetic('/'),
         Binary::Rem => arithmetic('%'),
         Binary::FloatDiv | Binary::Pow => wrong(Expected::Number, is_number, l, r),
-        Binary::And | Binary::Or | Binary::AndThen | Binary::OrElse => {
-            wrong(Expected::Boolean, |v| matches!(v, Value::Boolean(_)), l, r)
-        }
+        Binary::And | Binary::Or | Binary::AndThen | Binary::OrElse => wrong(Expected::Boolean, |v| matches!(v, Value::Boolean(_)), l, r),
         _ => not_compared(l, r),
     }
 }

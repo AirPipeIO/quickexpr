@@ -65,6 +65,7 @@ enum What {
     List,
     Index,
     Chain,
+    Unclosed,
 }
 
 /// A part of an expression: a value, a name, or something with operands, which are terms too. Round brackets are none:
@@ -105,6 +106,9 @@ pub enum TermKind<'s> {
     Index,
     /// Expressions with `;` between them.
     Chain,
+    /// More than one operand between a bracket that is never closed and a `;`, which the language allows, as in
+    /// `1; (len(a, 2; 3`. All are evaluated, and the value is that of the first.
+    Unclosed,
 }
 
 impl Syntax {
@@ -154,9 +158,7 @@ impl Syntax {
                     let position = self.parts[at].position.clone();
                     lexer.source.pieces(text, first, |piece| {
                         let (what, position) = match piece {
-                            Piece::Text(text) => {
-                                (What::Value(lexer.source.unescaped(text).into()), text.start as usize..text.end as usize)
-                            }
+                            Piece::Text(text) => (What::Value(lexer.source.unescaped(text).into()), text.start as usize..text.end as usize),
                             Piece::Slot(slot) => (What::Slot(slot as usize), position.clone()),
                         };
                         nodes.push(None);
@@ -171,8 +173,9 @@ impl Syntax {
 
     fn part(&self, tree: &Tree, node: u32, lexer: &Lexer<'_>) -> Part {
         let what = match tree[node].kind {
-            // One that has something in it is not here.
-            Kind::Group => What::Value(Value::Empty),
+            // One that has one thing in it is not here.
+            Kind::Group if tree[node].count == 0 => What::Value(Value::Empty),
+            Kind::Group => What::Unclosed,
             Kind::Unary(Unary::Neg) => What::Unary("-"),
             Kind::Unary(Unary::Not) => What::Unary("!"),
             Kind::Binary(operator) => What::Binary(written(operator, false)),
@@ -219,6 +222,7 @@ impl<'s> Term<'s> {
             What::List => TermKind::List,
             What::Index => TermKind::Index,
             What::Chain => TermKind::Chain,
+            What::Unclosed => TermKind::Unclosed,
         }
     }
 
@@ -256,11 +260,10 @@ impl fmt::Debug for Term<'_> {
     }
 }
 
-/// What is in some brackets, through any number of them. Of more than one value in them, which only an expression
-/// that fails can have, the first.
+/// What is in some brackets, through any number of them.
 fn inside(tree: &Tree, mut node: u32) -> u32 {
-    while let (Kind::Group, Some(first)) = (tree[node].kind, tree.first(node)) {
-        node = first;
+    while let (Kind::Group, Some(only)) = (tree[node].kind, tree.only(node)) {
+        node = only;
     }
     node
 }

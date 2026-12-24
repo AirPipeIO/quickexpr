@@ -3,7 +3,7 @@
 use crate::convert::ToValue;
 use crate::error::Error;
 use crate::frame::{Assigned, Host, Keeps};
-use crate::value::Value;
+use crate::value::{Type, Value};
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasher, Hash};
@@ -72,7 +72,7 @@ pub trait Store: Source {
     /// Give a name a value. That it keeps its type was seen to before, unless the compiler has
     /// [`untyped_variables`](crate::Compiler::untyped_variables).
     ///
-    /// The evaluation reads the name again from here, so it sees what became of the value.
+    /// The evaluation reads this name again, and any other that it reads after this, so it sees what became of them.
     fn set(&mut self, name: &str, value: Value<'static>) -> Result<(), Error>;
 
     /// Whether every name can be set, and gives the value it was given last. Then an evaluation need not copy what
@@ -190,7 +190,9 @@ impl<'a, S: Source + ?Sized> Host<'a> for Reader<'a, S> {
 /// An evaluation's view of a store that is changed when the evaluation is over.
 pub(crate) struct Collector<'a, S: ?Sized> {
     pub store: &'a S,
-    pub assigned: Vec<(Assigned, Value<'a>)>,
+    /// Most expressions assign to one variable. The others are in a list, which takes memory of its own.
+    pub first: Option<(Assigned, Value<'a>)>,
+    pub more: Vec<(Assigned, Value<'a>)>,
 }
 
 impl<'a, S: Store + ?Sized> Host<'a> for Collector<'a, S> {
@@ -204,7 +206,10 @@ impl<'a, S: Store + ?Sized> Host<'a> for Collector<'a, S> {
         Keeps::AtEnd
     }
     fn hand_over(&mut self, variable: Assigned, value: Value<'a>) {
-        self.assigned.push((variable, value));
+        match self.first {
+            None => self.first = Some((variable, value)),
+            Some(_) => self.more.push((variable, value)),
+        }
     }
     fn call(&mut self, name: &str, argument: &Value<'_>) -> Result<Option<Value<'a>>, Error> {
         self.store.call(name, argument)
@@ -217,6 +222,9 @@ pub(crate) struct Writer<'s, S: ?Sized>(pub &'s mut S);
 impl<'a, S: Store + ?Sized> Host<'a> for Writer<'_, S> {
     fn get(&mut self, name: &str) -> Result<Option<Value<'a>>, Error> {
         Ok(self.0.get(name)?.map(Value::into_owned))
+    }
+    fn type_of(&mut self, name: &str) -> Result<Option<Type>, Error> {
+        Ok(self.0.get(name)?.map(|value| value.type_of()))
     }
     fn set(&mut self, name: &str, value: Value<'static>) -> Result<(), Error> {
         self.0.set(name, value)

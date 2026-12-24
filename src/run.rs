@@ -170,12 +170,7 @@ impl Program {
     }
 
     #[inline(always)]
-    fn run_host<'a>(
-        &'a self,
-        slots: &'a [Value<'a>],
-        mut registers: impl Registers,
-        host: &mut dyn Host<'a>,
-    ) -> Result<Value<'a>, Error> {
+    fn run_host<'a>(&'a self, slots: &'a [Value<'a>], mut registers: impl Registers, host: &mut dyn Host<'a>) -> Result<Value<'a>, Error> {
         self.start(slots, &mut registers);
         let mut frame = Frame::new(self, slots, host);
         let first = frame.ask(&mut registers.view());
@@ -246,7 +241,13 @@ impl Program {
 
     /// Do the steps from number `at` on, up to the first that this cannot do, or that fails.
     #[inline(always)]
-    fn steps<'a>(&self, mut at: usize, slots: &[Value<'a>], kept: Option<&Kept<'a>>, registers: &mut impl Registers) -> Result<Cell, usize> {
+    fn steps<'a>(
+        &self,
+        mut at: usize,
+        slots: &[Value<'a>],
+        kept: Option<&Kept<'a>>,
+        registers: &mut impl Registers,
+    ) -> Result<Cell, usize> {
         while let Some(step) = self.steps.get(at) {
             at += 1;
             let (a, b) = (registers.get(step.a), registers.get(step.b));
@@ -349,7 +350,14 @@ pub(crate) fn quick(step: &Step, a: Cell, b: Cell) -> Option<Cell> {
 
 /// What a step gives that reads strings and lists and makes none. `None` for one that makes any.
 #[inline(never)]
-pub(crate) fn easy(program: &Program, step: Step, a: Cell, b: Cell, values: Values<'_, '_>, registers: &View<'_>) -> Result<Option<Cell>, Error> {
+pub(crate) fn easy(
+    program: &Program,
+    step: Step,
+    a: Cell,
+    b: Cell,
+    values: Values<'_, '_>,
+    registers: &View<'_>,
+) -> Result<Option<Cell>, Error> {
     let (first, second) = (&mut spare(), &mut spare());
     if step.code.makes() {
         return Ok(None);
@@ -446,7 +454,12 @@ pub(crate) fn easy(program: &Program, step: Step, a: Cell, b: Cell, values: Valu
                 Code::Load if old.is_set() => old,
                 Code::Assign if values.kept.is_some_and(|kept| kept.through) => return Ok(None),
                 // A variable keeps its type.
-                Code::Assign if a.tag != Tag::Kept && (old.tag == Tag::Unset || program.setup.untyped || old.tag == a.tag && a.scalar().is_some()) => a,
+                Code::Assign
+                    if a.tag != Tag::Kept
+                        && (old.tag == Tag::Unset || program.setup.untyped || old.tag == a.tag && a.scalar().is_some()) =>
+                {
+                    a
+                }
                 _ => return Ok(None),
             }
         }

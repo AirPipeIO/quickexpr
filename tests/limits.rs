@@ -183,7 +183,11 @@ fn arguments_are_no_list() {
     for text in ["contains((1, 2), 2)", "contains(list, 2)", "if(true, (1, 2), 3) == list", "missing == 1 || contains((1, 2), 2)"] {
         let (expr, slots) = (compiler.compile(text).unwrap(), [list.clone()]);
         let result = expr.eval(&slots);
-        assert_eq!(result, if text.contains("missing") { Err(Error::UnknownVariable("missing".into())) } else { Ok(true.into()) }, "{text}");
+        assert_eq!(
+            result,
+            if text.contains("missing") { Err(Error::UnknownVariable("missing".into())) } else { Ok(true.into()) },
+            "{text}"
+        );
     }
-    assert_eq!(compiler.compile("((list, 1), 1)").unwrap().eval(&[list.clone()]), Err(Error::TooNested(1)));
+    assert_eq!(compiler.compile("((list, 1), 1)").unwrap().eval(std::slice::from_ref(&list)), Err(Error::TooNested(1)));
 }
