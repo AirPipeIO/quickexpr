@@ -1,0 +1,32 @@
+== src/core/formulas.rs
+d34 1
+a34 1
+use quickexpr::{ToValue, Value};
+d53 13
+a65 2
+    let result =
+        quickexpr::eval_with(formula, row).map_err(|e| format!("Formula evaluation error: {}", e))?;
+d71 8
+a78 10
+/// What a formula sees of a field
+impl ToValue for FieldValue {
+    fn to_value(&self) -> Value<'_> {
+        match self {
+            FieldValue::Numeric(n) => Value::Float(*n),
+            FieldValue::Timestamp(t) => Value::Float(*t),
+            FieldValue::Text(s) => s.as_str().into(),
+            FieldValue::Bool(b) => Value::Boolean(*b),
+            FieldValue::Null => Value::Empty,
+        }
+d82 2
+a83 2
+/// Convert the result of a formula to FieldValue
+fn eval_to_field_value(val: &Value<'_>) -> Result<FieldValue, String> {
+d85 6
+a90 6
+        Value::Float(f) => Ok(FieldValue::Numeric(*f)),
+        Value::Int(i) => Ok(FieldValue::Numeric(*i as f64)),
+        Value::String(s) => Ok(FieldValue::Text(s.to_string())),
+        Value::Boolean(b) => Ok(FieldValue::Bool(*b)),
+        Value::Empty => Ok(FieldValue::Null),
+        Value::Tuple(_) => Err("Tuple results are not supported".to_string()),

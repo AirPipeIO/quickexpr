@@ -1,0 +1,40 @@
+== src/main.rs
+d106 1
+a106 1
+            if let Some(expr_err) = e.downcast_ref::<quickexpr::Error>() {
+== src/nested_env/expand.rs
+d5 1
+a5 1
+use quickexpr::Error as ExprError;
+d14 1
+a14 1
+    Expr(ExprError),
+== src/nested_env/expr.rs
+d3 1
+a3 1
+use quickexpr::Error;
+d6 1
+a6 1
+    fn eval(&self) -> Result<String, Error>;
+d10 1
+a10 1
+    fn eval(&self) -> Result<Self, Error> {
+d15 1
+a15 1
+pub fn eval(input: &str) -> Result<Cow<'_, str>, Error> {
+d23 1
+a23 1
+fn eval_recursive(input: &str, is_eval: bool) -> Result<Cow<'_, str>, Error> {
+d53 4
+a56 1
+        let expr = quickexpr::eval(&result)?.to_text().into_owned();
+== src/nested_env/mod.rs
+d4 1
+a4 1
+use quickexpr::Error as ExprError;
+d55 1
+a55 1
+    fn flatten(&self) -> Result<Cow<'_, str>, ExprError> {
+d62 1
+a62 1
+    fn flatten_with_opts(&self, opts: &MergeOption) -> Result<Cow<'_, str>, ExprError> {

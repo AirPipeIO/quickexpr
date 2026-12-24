@@ -1,0 +1,51 @@
+== src/policy.rs
+d5 1
+a5 1
+use quickexpr::{Compiler, Expr, Role};
+a31 3
+/// The values are passed in the order of these names.
+const CONDITIONS: Compiler = Compiler::new().names(CONDITION_WHITELIST).read_only();
+
+d35 1
+a35 1
+    pub expr: Expr,
+d44 1
+a44 1
+        let expr = CONDITIONS.compile(&s).map_err(serde::de::Error::custom)?;
+d47 1
+a47 2
+        let identifiers = expr.identifiers();
+        if let Some(func) = identifiers.iter().find(|i| i.role == Role::Call) {
+d50 1
+a50 1
+                func.name
+d53 2
+a54 2
+        for var in &identifiers {
+            if !CONDITION_WHITELIST.contains(&var.name.as_str()) {
+d57 1
+a57 1
+                    var.name
+d66 14
+a79 3
+        expr.eval_bool(
+            &["actor", "agent-id", "session-id", "trusted", "bash", "/workspace"].map(Into::into),
+        )
+d86 1
+a86 1
+        Ok(Condition { raw: s, expr })
+d104 12
+a115 10
+        let values = [
+            context.actor.as_deref().unwrap_or(""),
+            context.agent_id.as_deref().unwrap_or(""),
+            context.session_id.as_deref().unwrap_or(""),
+            trust_level_str(&context.trust_level),
+            tool.name(),
+            context.working_directory.as_ref().and_then(|p| p.to_str()).unwrap_or(""),
+        ];
+        self.expr
+            .eval_bool(&values.map(Into::into))
+d1337 1
+a1337 1
+            expr: CONDITIONS.compile("trust_level > 3").unwrap(),

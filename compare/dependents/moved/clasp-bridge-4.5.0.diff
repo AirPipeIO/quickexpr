@@ -1,0 +1,53 @@
+== src/mapping.rs
+d4 1
+a4 1
+use quickexpr::Variables;
+d157 1
+a157 4
+                let mut variables = Variables::from([
+                    ("PI", std::f64::consts::PI),
+                    ("E", std::f64::consts::E),
+                ]);
+d161 2
+a162 1
+                    variables.extend([("value", v), ("x", v)]);
+d164 2
+a165 1
+                    variables.extend([("value", v), ("x", v)]);
+d168 13
+a180 5
+                match quickexpr::eval_mut(expr, &mut variables) {
+                    Ok(quickexpr::Value::Float(f)) => Value::Float(f),
+                    Ok(quickexpr::Value::Int(i)) => Value::Int(i),
+                    Ok(quickexpr::Value::Boolean(b)) => Value::Bool(b),
+                    Ok(quickexpr::Value::String(s)) => Value::String(s.into_owned()),
+== src/transform.rs
+d12 1
+a12 1
+use quickexpr::Compiler;
+d569 20
+a588 19
+        // `value` and `x` are this value, if it is a number
+        let number = |name: &str| match name {
+            "value" | "x" => {
+                let float = value.as_f64().map(quickexpr::Value::Float);
+                float.or_else(|| value.as_i64().map(quickexpr::Value::Int))
+            }
+            _ => None,
+        };
+        let constants = [("PI", PI.into()), ("E", std::f64::consts::E.into())];
+        let result = Compiler::new()
+            .constants(&constants)
+            .compile(expr)
+            .and_then(|expr| Ok(expr.eval_with(&number)?.into_owned()));
+
+        match result {
+            Ok(quickexpr::Value::Float(f)) => Value::Float(f),
+            Ok(quickexpr::Value::Int(i)) => Value::Int(i),
+            Ok(quickexpr::Value::Boolean(b)) => Value::Bool(b),
+            Ok(quickexpr::Value::String(s)) => Value::String(s.into_owned()),
+d845 6
+a850 3
+                let number = |name: &str| value.as_f64().filter(|_| name == "value");
+                quickexpr::eval_with(expr, &number)
+                    .and_then(|v| v.as_bool())
