@@ -861,3 +861,21 @@ fn a_known_if_as_an_argument() {
         assert_eq!(answer(plain.short_circuit()), answer(plain), "{text}");
     }
 }
+
+/// What an `if` gives is as good as its sides: one that ends in `&&` or `||` says nothing about the other.
+#[test]
+fn an_if_on_the_right_of_and_or() {
+    let slots = [Value::Boolean(true), Value::Boolean(false), Value::Int(0)];
+    let compiler = Compiler::new().names(&["t", "f", "x"]).short_circuit();
+    for (text, expected) in [
+        ("t && if(t, 5, f || !f)", "Expected a Value::Boolean, but got Int(5)."),
+        ("f || if(t, \"yes\", t && !f)", "Expected a Value::Boolean, but got String(\"yes\")."),
+        ("t && if(t, (1, 2), f || x == 0)", "Expected a Value::Boolean, but got Tuple([Int(1), Int(2)])."),
+        ("t && if(f, f || !f, x + 5)", "Expected a Value::Boolean, but got Int(5)."),
+        ("t && if(t, if(t, 5, f || !f), f || !f)", "Expected a Value::Boolean, but got Int(5)."),
+        ("t && if(t, f || !f, f || !f)", "Boolean(true)"),
+        ("t && if(f, 5, f || !f)", "Boolean(true)"),
+    ] {
+        assert_eq!(answer(compiler, text, &slots), expected, "{text}");
+    }
+}

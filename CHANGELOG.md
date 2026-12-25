@@ -5,6 +5,7 @@
 - With `short_circuit`, a list chosen by an `if` whose test is known, `len(if(true, (1, 2), 0))`, was given to the
   function as separate arguments, and `if(true, a[0], 0)[1]` read the wrong item. Both are one value now, as without the
   setting.
+- With `short_circuit`, `yes && if(yes, 5, a || b)` gave `5`, and is the error now that `yes && 5` is.
 
 ## 0.2.0 (2026-12-24)
 
