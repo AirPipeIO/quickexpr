@@ -70,6 +70,9 @@ struct Visit {
     node: u32,
     done: u32,
     next: Option<u32>,
+    /// Whether it took the place of an `if` whose test is known. It is one value for what it is in, however it is
+    /// written: the tree still has the `if` there.
+    chosen: bool,
 }
 
 /// How many variables are compared one by one. More are looked up.
@@ -407,7 +410,7 @@ impl<'c> Lower<'c> {
 
     /// Make the steps of the whole tree.
     fn tree(&mut self, tree: &Tree, root: u32) -> Result<(), Error> {
-        let mut path = Stack::new(Visit { node: 0, done: 0, next: None });
+        let mut path = Stack::new(Visit { node: 0, done: 0, next: None, chosen: false });
         path.push(visit(tree, root));
         while let Err(error) = self.walk(tree, &mut path) {
             // What fails in a branch fails only when the evaluation gets there. A name that nothing can
@@ -429,7 +432,7 @@ impl<'c> Lower<'c> {
 
     /// Walk the tree in the order it is evaluated.
     fn walk(&mut self, tree: &Tree, path: &mut Stack<Visit, 16>) -> Result<(), Error> {
-        while let Some(&Visit { node: at, done, next }) = path.last() {
+        while let Some(&Visit { node: at, done, next, chosen }) = path.last() {
             let node = &tree[at];
             if done > 0 {
                 // Of a chain only the last value is kept, of a bracket only the first.
@@ -447,7 +450,7 @@ impl<'c> Lower<'c> {
                         Next::Operand => {}
                         Next::Only(kid) => {
                             path.pop();
-                            path.push(visit(tree, kid));
+                            path.push(Visit { chosen: true, ..visit(tree, kid) });
                             continue;
                         }
                         Next::Done => {
@@ -466,7 +469,7 @@ impl<'c> Lower<'c> {
             }
             path.pop();
             // An assignment knows its name.
-            if let Some(&Visit { node: outer, done: 1, .. }) = path.last() {
+            if let (Some(&Visit { node: outer, done: 1, .. }), false) = (path.last(), chosen) {
                 if matches!(tree[outer].kind, Kind::Assign(_)) && self.target(node.kind).is_some() {
                     self.push_cell(Cell::EMPTY);
                     continue;
@@ -475,6 +478,7 @@ impl<'c> Lower<'c> {
             // A call reads the list that is its argument member by member, and a member of a member is
             // read in one go.
             let part = match node.kind {
+                _ if chosen => false,
                 Kind::Tuple => is_argument(tree, path),
                 Kind::Index if node.count == 2 => {
                     matches!(path.last(), Some(outer) if outer.done == 1 && matches!(tree[outer.node].kind, Kind::Index))
@@ -1335,14 +1339,14 @@ fn split(values: Vec<Value<'static>>) -> (Vec<Cell>, Box<[Value<'static>]>) {
 
 #[inline]
 fn visit(tree: &Tree, node: u32) -> Visit {
-    Visit { node, done: 0, next: tree.first(node) }
+    Visit { node, done: 0, next: tree.first(node), chosen: false }
 }
 
 /// Whether the node below this path is the list [`Tree::argument_list`] finds for a call.
 fn is_argument(tree: &Tree, path: &[Visit]) -> bool {
-    for Visit { node, .. } in path.iter().rev() {
+    for Visit { node, chosen, .. } in path.iter().rev() {
         match tree[*node].kind {
-            Kind::Group if tree[*node].count == 1 => {}
+            Kind::Group if tree[*node].count == 1 && !chosen => {}
             Kind::Call(_) => return true,
             _ => return false,
         }
