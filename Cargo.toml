@@ -1,6 +1,6 @@
 [package]
 name = "quickexpr"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 rust-version = "1.80"
 description = "Fast, safe expression evaluator for Rust: compile once, evaluate many times."
