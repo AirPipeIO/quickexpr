@@ -13,6 +13,7 @@ in its place. Every example on it is a test of this crate.
 - [Values](#values)
 - [Errors](#errors)
 - [Serde](#serde)
+- [What was asked for in evalexpr](#what-was-asked-for-in-evalexpr)
 - [Other](#other)
 
 ## The change most programs need
@@ -455,6 +456,139 @@ assert_eq!(serde_json::to_string(&variables)?, r#"{"a":5,"b":["x",null]}"#);
 # }
 # Ok::<(), serde_json::Error>(())
 ```
+
+## What was asked for in evalexpr
+
+Requests from the issues and pull requests of evalexpr, with their own examples where they have one. Those that change
+what an expression gives are settings of the `Compiler`, off by default, so `Compiler::evalexpr_11()` alone still
+answers as evalexpr 11 does. [LANGUAGE.md](LANGUAGE.md#settings) has more examples of each setting.
+
+| Asked for | Here |
+|---|---|
+| Regular expressions that are compiled once ([#184][184]) | always, for a pattern that is written in the expression |
+| Values that are computed when they are read ([#104][104], [#162][162]) | a `Source` returns a `Value`, borrowed or not |
+| `min(1e19, 2e19)` is `1e19` ([#207][207]) | `Compiler::new()`; not in `evalexpr_11()` |
+| `1 / 4` is `0.25` ([#125][125], [#168][168]) | `float_division` |
+| `0.1 + 0.2` is `0.3` ([#115][115]) | `decimal` |
+| `true \|\| a` without a value for `a` ([#155][155]) | `short_circuit` |
+| The members of a tuple, and tuples of one ([#99][99], [#154][154], [#57][57]) | `square_brackets` |
+| `a.b` for a field of a field ([#117][117]) | `Variables::from_serialize`, feature `serde` |
+| Text and numbers joined by `+` ([#42][42]) | `join_values` |
+| A variable that is assigned another type ([#67][67], [#165][165]) | `untyped_variables` |
+| Only some of the built-in functions ([#112][112]) | `builtins` |
+| `1x` reported as a wrong number, not as an unknown name ([#134][134]) | `strict` |
+| An expression written out with its structure visible ([#137][137]) | `Expr::syntax`, as [above](#looking-into-an-expression) |
+
+Settings can be put together:
+
+```rust
+use quickexpr::{Compiler, Value};
+
+let compiler = Compiler::evalexpr_11().float_division().decimal().short_circuit().join_values();
+let eval = |text: &str| compiler.compile(text)?.eval(&[]).map(Value::into_owned);
+assert_eq!(eval("1 / 4")?, Value::Float(0.25));
+assert_eq!(eval("0.1 + 0.2")?, Value::Float(0.3));
+assert_eq!(eval("true || a")?, Value::Boolean(true));
+assert_eq!(quickexpr::eval("min(1e19, 2e19)")?, Value::Float(1e19));
+assert_eq!(eval(r#""order " + 7"#)?.as_str()?, "order 7");
+# Ok::<(), quickexpr::Error>(())
+```
+
+`decimal` calculates with an `f64` as with the decimal number that is written, which is exact for up to 15 digits.
+There is no number type to choose.
+
+Members of a tuple are counted from 0, and a list in square brackets has any length:
+
+```rust
+use quickexpr::{Compiler, Value};
+
+let compiler = Compiler::evalexpr_11().square_brackets();
+assert_eq!(compiler.compile("(1, 2, 3, 4)[3]")?.eval(&[])?, Value::Int(4));
+assert_eq!(compiler.compile("rows = [[1, 2], [3, 4]]; rows[1][0]")?.eval(&[])?, Value::Int(3));
+assert_eq!(compiler.compile("len([7])")?.eval(&[])?, Value::Int(1));
+# Ok::<(), quickexpr::Error>(())
+```
+
+The rows of a table, each as the variables of an expression, with no map to fill and columns that are computed only
+when the expression reads them:
+
+```rust
+use quickexpr::{Error, Expr, Source, Value};
+
+struct Row<'a> {
+    name: &'a str,
+    cents: i64,
+}
+
+impl Source for Row<'_> {
+    fn get(&self, name: &str) -> Result<Option<Value<'_>>, Error> {
+        Ok(match name {
+            "name" => Some(self.name.into()),
+            "price" => Some((self.cents as f64 / 100.0).into()),
+            _ => None,
+        })
+    }
+}
+
+let rule = Expr::new(r#"price > 10 && name != "test""#)?;
+let table = [Row { name: "pen", cents: 250 }, Row { name: "bag", cents: 4900 }, Row { name: "test", cents: 9900 }];
+let mut found = Vec::new();
+for row in &table {
+    if rule.eval_with(row)?.as_bool()? {
+        found.push(row.name);
+    }
+}
+assert_eq!(found, ["bag"]);
+# Ok::<(), Error>(())
+```
+
+Data with fields inside each other, from anything that serde can write:
+
+```rust
+# #[cfg(feature = "serde")] {
+use quickexpr::{Value, Variables};
+
+let variables = Variables::from_serialize(&serde_json::json!({ "a": { "b": 4 }, "tags": ["x", "y"] }))?;
+assert_eq!(quickexpr::eval_with("a.b + len(tags)", &variables)?, Value::Int(6));
+# }
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+A variable whose type changes, a choice of functions, and an error before any evaluation:
+
+```rust
+use quickexpr::Compiler;
+
+let untyped = Compiler::evalexpr_11().untyped_variables();
+assert_eq!(untyped.compile(r#"light = (); light = "on"; light"#)?.eval(&[])?.as_str()?, "on");
+
+let few = Compiler::evalexpr_11().builtins(&["min", "max"]);
+assert!(few.compile("max(1, 2)")?.eval(&[]).is_ok());
+assert!(few.compile("len(\"abc\")")?.eval(&[]).is_err());
+
+let strict = Compiler::evalexpr_11().strict();
+assert_eq!(strict.compile("2 * 1x").unwrap_err().to_string(), "Not a number: \"1x\".");
+# Ok::<(), quickexpr::Error>(())
+```
+
+[42]: https://github.com/ISibboI/evalexpr/issues/42
+[57]: https://github.com/ISibboI/evalexpr/issues/57
+[67]: https://github.com/ISibboI/evalexpr/issues/67
+[99]: https://github.com/ISibboI/evalexpr/issues/99
+[104]: https://github.com/ISibboI/evalexpr/pull/104
+[112]: https://github.com/ISibboI/evalexpr/issues/112
+[115]: https://github.com/ISibboI/evalexpr/issues/115
+[117]: https://github.com/ISibboI/evalexpr/issues/117
+[125]: https://github.com/ISibboI/evalexpr/issues/125
+[134]: https://github.com/ISibboI/evalexpr/issues/134
+[137]: https://github.com/ISibboI/evalexpr/pull/137
+[154]: https://github.com/ISibboI/evalexpr/issues/154
+[155]: https://github.com/ISibboI/evalexpr/issues/155
+[162]: https://github.com/ISibboI/evalexpr/issues/162
+[165]: https://github.com/ISibboI/evalexpr/pull/165
+[168]: https://github.com/ISibboI/evalexpr/issues/168
+[184]: https://github.com/ISibboI/evalexpr/issues/184
+[207]: https://github.com/ISibboI/evalexpr/pull/207
 
 ## Other
 

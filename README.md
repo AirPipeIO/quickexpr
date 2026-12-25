@@ -237,7 +237,7 @@ for since:
 | The names that an expression uses, and its structure | [#37](https://github.com/ISibboI/evalexpr/issues/37), [#137](https://github.com/ISibboI/evalexpr/issues/137) | `Expr::identifiers`, `Expr::syntax` |
 | Leave functions of the language out | [#112](https://github.com/ISibboI/evalexpr/issues/112) | `builtins` |
 | `1 / 16` gives `0.0625` | [#125](https://github.com/ISibboI/evalexpr/issues/125), [#168](https://github.com/ISibboI/evalexpr/issues/168) | `float_division` |
-| `0.1 + 0.2` gives `0.3` | [#111](https://github.com/ISibboI/evalexpr/issues/111), [#115](https://github.com/ISibboI/evalexpr/issues/115), [#140](https://github.com/ISibboI/evalexpr/issues/140) | `decimal` |
+| `0.1 + 0.2` gives `0.3` | [#115](https://github.com/ISibboI/evalexpr/issues/115) | `decimal` |
 | `true \|\| x` does not evaluate `x`, and `if` only the value it chooses | [#155](https://github.com/ISibboI/evalexpr/issues/155) | `short_circuit` |
 | A member of a list: `list[0]` | [#99](https://github.com/ISibboI/evalexpr/issues/99), [#154](https://github.com/ISibboI/evalexpr/issues/154) | `square_brackets` |
 | Lists of one value and of none: `[1]`, `[]` | [#56](https://github.com/ISibboI/evalexpr/issues/56), [#57](https://github.com/ISibboI/evalexpr/issues/57) | `square_brackets` |
@@ -247,6 +247,8 @@ for since:
 | `1x` is reported as a number that is wrong, not as an unknown name | [#134](https://github.com/ISibboI/evalexpr/issues/134) | `strict` |
 | A variable that is assigned a value of another type | [#67](https://github.com/ISibboI/evalexpr/issues/67), [#165](https://github.com/ISibboI/evalexpr/issues/165) | `untyped_variables` |
 | Errors that say where they are | [#36](https://github.com/ISibboI/evalexpr/issues/36) | `locate_errors` |
+
+[MIGRATING.md](MIGRATING.md#what-was-asked-for-in-evalexpr) has examples of these in Rust.
 
 ## Settings
 
