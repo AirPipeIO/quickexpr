@@ -836,3 +836,28 @@ fn errors_show_their_place() {
     assert_eq!(error.show("1").to_string(), error.clone().without_position().to_string());
     assert_eq!(Error::ReadOnly.show("1").to_string(), Error::ReadOnly.to_string());
 }
+
+/// The value of an `if` whose test is known takes its place, and is one value there however it is written.
+#[test]
+fn a_known_if_as_an_argument() {
+    let slots = [Value::from(vec![Value::from(vec![Value::Int(5), Value::Int(6)]), Value::Int(7)])];
+    let plain = Compiler::new().names(&["a"]).constants(&[("yes", Value::Boolean(true))]).square_brackets();
+    for text in [
+        "len(if(true, (\"ab\", \"c\"), 0))",
+        "len(if(1 < 2, (\"ab\", \"c\"), 0))",
+        "len(if(yes, ((\"ab\", \"c\")), 0))",
+        "len((if(true, if(false, 0, (1, 2, 3)), 0)))",
+        "str::from(if(true, (1, 2), 0))",
+        "(7, str::from(if(true, (1, 2), 0)))",
+        "max(if(true, (1, 2), 0), 3)",
+        "max(if(true, (1, 2), 0))",
+        "len(if(true, str::from((1, 2)), 0))",
+        "if(true, a[0], 0)[1]",
+        "if(true, (a[0]), 0)[1]",
+        "a[if(true, a[0], 0)[1] - 6]",
+    ] {
+        let answer =
+            |compiler: Compiler| format!("{:?}", compiler.compile(text).and_then(|expr| expr.eval(&slots).map(|value| value.into_owned())));
+        assert_eq!(answer(plain.short_circuit()), answer(plain), "{text}");
+    }
+}

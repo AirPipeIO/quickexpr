@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1 (unreleased)
+
+- With `short_circuit`, a list chosen by an `if` whose test is known, `len(if(true, (1, 2), 0))`, was given to the
+  function as separate arguments, and `if(true, a[0], 0)[1]` read the wrong item. Both are one value now, as without the
+  setting.
+
 ## 0.2.0 (2026-12-24)
 
 Everything that 0.1.0 has works as before. Only the limit for patterns is another one, see below.
