@@ -582,6 +582,8 @@ impl<'c> Lower<'c> {
             self.branches.pop();
         }
         self.joined = here;
+        // The last part was, the others may not have been.
+        self.decided = usize::MAX;
     }
 
     /// Take the last item and put it in the register that is next, where all branches leave their value.
